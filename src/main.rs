@@ -23,6 +23,7 @@ mod sysstats;
 mod terminal;
 mod update;
 mod view;
+mod winstate;
 
 fn main() -> eframe::Result {
     let dev = std::env::var_os("SCUTTLE_DEV").is_some();
@@ -50,8 +51,18 @@ fn main() -> eframe::Result {
         .with_title("scuttle")
         .with_icon(window_icon())
         .with_inner_size([1280.0, 800.0]);
+    // Open as the last window closed: its size, and (not for test windows) its place and maximized state.
+    let geo = winstate::load();
+    if let Some(s) = geo.size {
+        vp = vp.with_inner_size(s);
+    }
     if dev {
         vp = vp.with_active(false).with_position([-3000.0, 100.0]).with_taskbar(false);
+    } else {
+        if let Some(p) = geo.pos {
+            vp = vp.with_position(p);
+        }
+        vp = vp.with_maximized(geo.maximized);
     }
     // We pace frames ourselves (request_repaint_after); vsync would make the GL swap busy-wait on some drivers.
     let mut options = eframe::NativeOptions { viewport: vp, ..Default::default() };

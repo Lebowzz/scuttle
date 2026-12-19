@@ -111,6 +111,9 @@ pub struct App {
     sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
+    /// Window size/place and the agents panel width, saved for the next window.
+    win: crate::winstate::WinState,
+    side_default: f32,
     show_overview: bool,
     /// Which parts of the agents panel are shown (a saved preference).
     sections: Sections,
@@ -199,6 +202,7 @@ impl App {
             Err(e) => (None, Integration::attach(std::path::PathBuf::new()), Some(e)),
         };
         let (keys, key_issues) = Keys::load(&crate::proto::base_dir());
+        let geo = crate::winstate::load();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             tabs: Vec::new(),
@@ -223,6 +227,8 @@ impl App {
             notes: Notes::new(),
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
+            win: crate::winstate::WinState::new(geo),
+            side_default: geo.side.unwrap_or(540.0),
             show_overview: true,
             sections: Sections::load(),
             notes_root: (String::new(), String::new()),
@@ -2518,6 +2524,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_workspace();
         self.notes.flush();
+        self.win.flush();
         self.integ.cleanup();
         // Don't drop the panes here: closing a Windows pseudo-console can block forever while nobody
         // drains its output. The OS tears the shells down with the process. A watchdog guarantees
@@ -2657,11 +2664,14 @@ impl eframe::App for App {
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         // The git watcher only runs git while its section is on screen.
         self.git.visible.store(self.show_overview && self.sections.git, std::sync::atomic::Ordering::Relaxed);
+        let mut side = None;
         if self.show_overview {
-            let r = egui::Panel::right("agents").default_size(540.0).min_size(300.0).resizable(true).show(ui, |ui| self.agents_panel(ui));
+            let r = egui::Panel::right("agents").default_size(self.side_default).min_size(300.0).resizable(true).show(ui, |ui| self.agents_panel(ui));
+            side = Some(r.response.rect.width());
             // Right-click anywhere in the panel: choose its sections.
             self.sections.context_menu(&r.response);
         }
+        self.win.track(ui.ctx(), side);
 
         let t = ui.input(|i| i.time);
         let agent_states: HashMap<PaneId, AgentState> = self.panes.keys().filter_map(|id| self.pane_state(*id).map(|s| (*id, s))).collect();

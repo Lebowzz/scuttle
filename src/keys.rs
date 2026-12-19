@@ -126,6 +126,9 @@ const KEY_NAMES: &[(&str, Key)] = &[
     ("backspace", Key::Backspace),
     ("esc", Key::Escape),
     ("escape", Key::Escape),
+    ("plus", Key::Plus),
+    ("minus", Key::Minus),
+    ("equals", Key::Equals),
 ];
 
 fn digit(k: Key) -> Option<u8> {

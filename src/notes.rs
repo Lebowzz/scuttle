@@ -13,6 +13,8 @@ use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer
 /// Height of the header row: all the space the notes take while collapsed.
 pub const HEADER_H: f32 = 24.0;
 const MIN_OPEN_H: f32 = 72.0;
+/// Notes text size; Ctrl +/-/0 change it while the notes have the keyboard (or the mouse, in the preview).
+const FONT: f32 = 13.0;
 const SAVE_DELAY: Duration = Duration::from_millis(1000);
 
 /// Widget id of the editor. While it has keyboard focus the terminal leaves the keyboard alone.
@@ -38,6 +40,7 @@ pub struct Notes {
     pub open: bool,
     height: f32,
     preview: bool,
+    font: f32,
     /// Rendered-markdown cache, only while the preview is shown.
     cache: Option<CommonMarkCache>,
 }
@@ -89,6 +92,7 @@ impl Notes {
             open: prefs["open"].as_bool().unwrap_or(true),
             height: prefs["height"].as_f64().map_or(130.0, |h| h as f32).clamp(MIN_OPEN_H, 600.0),
             preview: prefs["preview"].as_bool().unwrap_or(false),
+            font: prefs["font"].as_f64().map_or(FONT, |f| f as f32).clamp(8.0, 32.0),
             cache: None,
         }
     }
@@ -122,7 +126,7 @@ impl Notes {
             self.save_text();
         }
         if self.prefs_dirty.take().is_some() {
-            let v = serde_json::json!({ "open": self.open, "height": self.height, "preview": self.preview });
+            let v = serde_json::json!({ "open": self.open, "height": self.height, "preview": self.preview, "font": self.font });
             let _ = std::fs::create_dir_all(dir());
             let _ = std::fs::write(prefs_path(), v.to_string());
         }
@@ -239,12 +243,45 @@ impl Notes {
         });
     }
 
+    /// Ctrl +/-/0 meant for the notes: taken here, before egui would zoom the whole window with them.
+    fn zoom_keys(&mut self, ui: &mut Ui) {
+        use egui::gui_zoom::kb_shortcuts as k;
+        let f = ui.ctx().input_mut(|i| {
+            if i.consume_shortcut(&k::ZOOM_RESET) {
+                Some(FONT)
+            } else if i.consume_shortcut(&k::ZOOM_IN) || i.consume_shortcut(&k::ZOOM_IN_SECONDARY) {
+                Some(self.font + 1.0)
+            } else if i.consume_shortcut(&k::ZOOM_OUT) {
+                Some(self.font - 1.0)
+            } else {
+                None
+            }
+        });
+        if let Some(f) = f.map(|f| f.clamp(8.0, 32.0)).filter(|f| *f != self.font) {
+            self.font = f;
+            self.prefs_dirty = Some(Instant::now());
+            if self.cache.is_some() {
+                self.cache = Some(CommonMarkCache::default()); // row heights changed
+            }
+        }
+    }
+
     fn body(&mut self, ui: &mut Ui) {
         if self.key.is_empty() {
             ui.label(RichText::new("…").weak());
             return;
         }
+        let area = ui.available_rect_before_wrap();
+        let mine = if self.preview { ui.rect_contains_pointer(area) } else { ui.memory(|m| m.has_focus(edit_id())) };
+        if mine {
+            self.zoom_keys(ui);
+        }
         if self.preview {
+            // Every text style scaled with the notes size (unchanged at the default).
+            let scale = self.font / FONT;
+            for f in ui.style_mut().text_styles.values_mut() {
+                f.size *= scale;
+            }
             let cache = self.cache.get_or_insert_with(CommonMarkCache::default);
             if self.text.trim().is_empty() {
                 ui.label(RichText::new("No notes yet. ✏ to write some.").weak().size(12.0));
@@ -266,7 +303,7 @@ impl Notes {
                 .id(id)
                 .lock_focus(true) // Tab indents instead of moving focus
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 4)))
-                .font(egui::FontId::proportional(13.0))
+                .font(egui::FontId::proportional(self.font))
                 .desired_width(f32::INFINITY)
                 .min_size(egui::vec2(avail.x - 12.0, avail.y - 2.0))
                 .hint_text("Notes for this project.\n- a line starting with - or 1. continues the list on Enter\n- Tab / Shift+Tab indent, Esc returns to the terminal")

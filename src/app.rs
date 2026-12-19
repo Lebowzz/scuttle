@@ -26,6 +26,8 @@ use crate::view;
 
 struct Tab {
     name: String,
+    /// A name the user gave the tab; without one the tab is named after the folder its focused pane is in.
+    title: Option<String>,
     root: Node,
     focused: PaneId,
     /// When set, only this pane is shown, filling the tab.
@@ -111,6 +113,8 @@ pub struct App {
     sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
+    /// The tab whose name is being edited, and the text so far.
+    renaming: Option<(usize, String)>,
     show_overview: bool,
     /// Which parts of the agents panel are shown (a saved preference).
     sections: Sections,
@@ -223,6 +227,7 @@ impl App {
             notes: Notes::new(),
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
+            renaming: None,
             show_overview: true,
             sections: Sections::load(),
             notes_root: (String::new(), String::new()),
@@ -365,7 +370,7 @@ impl App {
             .filter_map(|t| {
                 let mut root = serde_json::from_value::<Node>(t["root"].clone()).ok()?;
                 root.map_ids(&map);
-                Some(serde_json::json!({ "name": t["name"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map) }))
+                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map) }))
             })
             .collect();
         let detached: Vec<Value> = saved["docs"].as_array().into_iter().flatten().filter(|d| d["detached"].as_bool() == Some(true)).cloned().collect();
@@ -426,7 +431,8 @@ impl App {
                 }
             }
             let name = t["name"].as_str().unwrap_or("shell").to_string();
-            self.tabs.push(Tab { name, root, focused, zoom });
+            let title = t["title"].as_str().map(String::from);
+            self.tabs.push(Tab { name, title, root, focused, zoom });
         }
         self.active = (ws["active"].as_u64().unwrap_or(0) as usize).min(self.tabs.len().saturating_sub(1));
         for pair in ws["anchors"].as_array().into_iter().flatten() {
@@ -444,7 +450,7 @@ impl App {
         let mut stray: Vec<PaneId> = self.panes.keys().copied().filter(|id| !placed.contains(id)).collect();
         stray.sort();
         for id in stray {
-            self.tabs.push(Tab { name: "recovered".into(), root: Node::Leaf(id), focused: id, zoom: None });
+            self.tabs.push(Tab { name: "recovered".into(), title: None, root: Node::Leaf(id), focused: id, zoom: None });
         }
     }
 
@@ -466,7 +472,7 @@ impl App {
             })
             .collect();
         serde_json::json!({
-            "tabs": self.tabs.iter().map(|t| serde_json::json!({ "name": t.name, "root": t.root, "focused": t.focused, "zoom": t.zoom })).collect::<Vec<_>>(),
+            "tabs": self.tabs.iter().map(|t| serde_json::json!({ "name": t.name, "title": t.title, "root": t.root, "focused": t.focused, "zoom": t.zoom })).collect::<Vec<_>>(),
             "active": self.active,
             "panes": panes,
             "feeds": self.feeds.iter().map(|(id, f)| serde_json::json!({ "id": id, "parent": f.parent, "agent_id": f.agent_id })).collect::<Vec<_>>(),
@@ -501,7 +507,7 @@ impl App {
     fn new_tab(&mut self, claude: bool) {
         if let Some(id) = self.spawn_pane(claude.then_some("claude"), claude, None) {
             let name = if claude { "claude".to_string() } else { format!("shell {}", self.tabs.len() + 1) };
-            self.tabs.push(Tab { name, root: Node::Leaf(id), focused: id, zoom: None });
+            self.tabs.push(Tab { name, title: None, root: Node::Leaf(id), focused: id, zoom: None });
             self.active = self.tabs.len() - 1;
         }
     }
@@ -569,7 +575,7 @@ impl App {
                 let mut leaves = Vec::new();
                 root.leaves(&mut leaves);
                 let focused = if leaves.contains(&tab.focused) { tab.focused } else { leaves[0] };
-                self.tabs.insert(ti, Tab { name: tab.name, root, focused, zoom: tab.zoom.filter(|z| *z != id) });
+                self.tabs.insert(ti, Tab { name: tab.name, title: tab.title, root, focused, zoom: tab.zoom.filter(|z| *z != id) });
             }
             None => {
                 if ti < self.active {
@@ -802,7 +808,7 @@ impl App {
             None => match self.tabs.get(self.active) {
                 Some(t) => (self.active, t.focused),
                 None => {
-                    self.tabs.push(Tab { name: "docs".into(), root: Node::Leaf(id), focused: id, zoom: None });
+                    self.tabs.push(Tab { name: "docs".into(), title: None, root: Node::Leaf(id), focused: id, zoom: None });
                     self.active = self.tabs.len() - 1;
                     return;
                 }
@@ -997,7 +1003,7 @@ impl App {
             self.key_notices(issues);
         }
         // While the notes editor has the keyboard, keys meant for the program stay with the editor.
-        let notes_focus = ctx.memory(|m| m.has_focus(notes::edit_id()));
+        let notes_focus = ctx.memory(|m| m.has_focus(notes::edit_id()) || m.has_focus(rename_id()));
         let mut hits = std::mem::take(&mut self.key_hits);
         hits.clear();
         let bindings = &self.keys.bindings;
@@ -1479,20 +1485,46 @@ impl App {
         (w, n, i, done)
     }
 
+    /// What a tab is called: the user's name for it, else the folder its focused pane works in, else its kind.
+    fn tab_label(&self, tab: &Tab) -> String {
+        if let Some(t) = &tab.title {
+            return t.clone();
+        }
+        let f = tab.focused;
+        let dir = self.sessions.get(&f).map(|s| s.cwd.as_str()).filter(|c| !c.is_empty()).or(self.pane_cwd.get(&f).map(String::as_str));
+        match dir.and_then(|d| d.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next()).filter(|n| !n.is_empty() && !n.ends_with(':')) {
+            Some(n) => n.to_string(),
+            None => tab.name.clone(),
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut Ui) {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let mut switch = None;
             let mut close_tab = None;
+            let mut rename: Option<(usize, Option<String>)> = None; // (tab, new title or None to reset)
+            let mut start_rename = None;
             let mut leaves = Vec::new();
             let mut segs = Vec::new();
             for (i, tab) in self.tabs.iter().enumerate() {
+                if let Some((_, text)) = self.renaming.as_mut().filter(|(r, _)| *r == i) {
+                    let ed = ui.add(egui::TextEdit::singleline(text).id(rename_id()).desired_width(140.0).hint_text("tab name"));
+                    if !ed.has_focus() && !ed.lost_focus() {
+                        ed.request_focus(); // first frame
+                    } else if ed.lost_focus() {
+                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let t = text.trim();
+                        rename = Some((i, if cancel { tab.title.clone() } else { (!t.is_empty()).then(|| trunc(t, 40)) }));
+                    }
+                    continue;
+                }
                 leaves.clear();
                 tab.root.leaves(&mut leaves);
                 tab_segments(&leaves, |id| self.strip_seg(id), &mut segs);
                 let strip = strip_visible(&segs);
                 let zoom = tab.zoom.filter(|z| leaves.contains(z));
-                let mut label = RichText::new(format!("{}{}", tab.name, if zoom.is_some() { " ⤢" } else { "" }));
+                let mut label = RichText::new(format!("{}{}", self.tab_label(tab), if zoom.is_some() { " ⤢" } else { "" }));
                 // The strip shows every pane's state; the name itself only lights up when one needs you.
                 if needs_you(&segs) {
                     label = label.color(state_color(AgentState::Waiting));
@@ -1512,6 +1544,17 @@ impl App {
                 if r.middle_clicked() {
                     close_tab = Some(i);
                 }
+                if r.double_clicked() {
+                    start_rename = Some(i);
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Rename tab").clicked() {
+                        start_rename = Some(i);
+                    }
+                    if tab.title.is_some() && ui.button("Name after folder").clicked() {
+                        rename = Some((i, None));
+                    }
+                });
                 if i == self.active && self.tabs.len() > 1 {
                     if ui.small_button("×").on_hover_text("Close tab (middle-click also works)").clicked() {
                         close_tab = Some(i);
@@ -1521,7 +1564,18 @@ impl App {
             if let Some(i) = switch {
                 self.active = i;
             }
+            if let Some((i, title)) = rename {
+                self.renaming = None;
+                if let Some(t) = self.tabs.get_mut(i) {
+                    t.title = title;
+                }
+            }
+            if let Some(i) = start_rename {
+                let current = self.tabs.get(i).map(|t| self.tab_label(t)).unwrap_or_default();
+                self.renaming = Some((i, current));
+            }
             if let Some(i) = close_tab {
+                self.renaming = None;
                 let mut ids = Vec::new();
                 self.tabs[i].root.leaves(&mut ids);
                 for id in ids {
@@ -2687,7 +2741,7 @@ impl eframe::App for App {
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
             // While the notes editor has the keyboard, the terminal neither takes focus back nor reads keys.
-            let mut notes_focus = ui.memory(|m| m.has_focus(notes::edit_id()));
+            let mut notes_focus = ui.memory(|m| m.has_focus(notes::edit_id()) || m.has_focus(rename_id()));
             let mut close_feeds = Vec::new();
             let mut doc_actions = Vec::new();
             for (id, r) in rects {
@@ -2962,6 +3016,11 @@ fn setup_fonts(ctx: &egui::Context) {
         monof.push("segoesym".into());
     }
     ctx.set_fonts(fonts);
+}
+
+/// The tab-name editor in the tab bar (while it has focus, keys go to it, not to the terminal).
+fn rename_id() -> egui::Id {
+    egui::Id::new("tab-rename")
 }
 
 /// The last layout, rewritten whenever it changes (a few hundred bytes; nothing is written while idle).

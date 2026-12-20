@@ -105,6 +105,45 @@ impl Node {
         }
     }
 
+    /// Put the tree `new` beside leaf `target` (split in `dir`, `new` second). When `target` can't be split on its
+    /// own (it sits in a stack / row, or isn't there), `new` goes beside the whole tree instead.
+    pub fn attach(self, target: PaneId, new: Node, dir: Dir, ratio: f32) -> Node {
+        fn go(n: Node, target: PaneId, new: &mut Option<Node>, dir: Dir, ratio: f32) -> Node {
+            match n {
+                Node::Leaf(id) if id == target && new.is_some() => {
+                    Node::Split { dir, ratio, a: Box::new(Node::Leaf(id)), b: Box::new(new.take().unwrap()) }
+                }
+                Node::Split { dir: d, ratio: r, a, b } => {
+                    let a = go(*a, target, new, dir, ratio);
+                    let b = go(*b, target, new, dir, ratio);
+                    Node::Split { dir: d, ratio: r, a: Box::new(a), b: Box::new(b) }
+                }
+                other => other,
+            }
+        }
+        let mut new = Some(new);
+        let n = go(self, target, &mut new, dir, ratio);
+        match new {
+            None => n,
+            Some(x) => Node::Split { dir, ratio: 0.55, a: Box::new(n), b: Box::new(x) },
+        }
+    }
+
+    /// Take pane `id` out of the tree, together with `followers` (its subagent feeds). Returns what is left
+    /// (None if nothing) and a tree for the taken panes: `id`, with its followers in a row underneath.
+    pub fn take_out(self, id: PaneId, followers: &[PaneId]) -> (Option<Node>, Node) {
+        let mut rest = self.remove(id);
+        for f in followers {
+            rest = rest.and_then(|r| r.remove(*f));
+        }
+        let moved = if followers.is_empty() {
+            Node::Leaf(id)
+        } else {
+            Node::Split { dir: Dir::Vertical, ratio: 0.58, a: Box::new(Node::Leaf(id)), b: Box::new(Node::Row(followers.to_vec())) }
+        };
+        (rest, moved)
+    }
+
     /// Remove a leaf; returns the remaining tree (None if it was the last one).
     pub fn remove(self, id: PaneId) -> Option<Node> {
         match self {
@@ -263,6 +302,42 @@ mod tests {
         // Removing the last stacked panes collapses the stack and the split.
         let n = n.remove(2).unwrap().remove(4).unwrap();
         assert!(matches!(n, Node::Leaf(1)));
+    }
+
+    #[test]
+    fn a_pane_taken_out_brings_its_feeds_and_leaves_the_rest() {
+        // [1 | 2 over Row(feeds 7, 8)] | 3
+        let mut n = Node::Leaf(1);
+        n.split(1, 2, Dir::Horizontal, 0.5);
+        n.split_row(2, 7, 0.6);
+        n.stack_push(7, 8);
+        n.split(1, 3, Dir::Vertical, 0.5);
+        let (rest, moved) = n.take_out(2, &[7, 8]);
+        assert_eq!(leaves(&rest.unwrap()), vec![1, 3]);
+        assert_eq!(leaves(&moved), vec![2, 7, 8]);
+        assert!(matches!(&moved, Node::Split { dir: Dir::Vertical, b, .. } if matches!(**b, Node::Row(_))));
+        // The only pane: nothing is left behind.
+        let (rest, moved) = Node::Leaf(4).take_out(4, &[]);
+        assert!(rest.is_none());
+        assert!(matches!(moved, Node::Leaf(4)));
+    }
+
+    #[test]
+    fn attach_puts_a_tree_beside_the_target_or_the_whole_layout() {
+        let mut n = Node::Leaf(1);
+        n.split(1, 2, Dir::Vertical, 0.5);
+        let moved = Node::Split { dir: Dir::Vertical, ratio: 0.58, a: Box::new(Node::Leaf(5)), b: Box::new(Node::Row(vec![6])) };
+        let n = n.attach(2, moved, Dir::Horizontal, 0.5);
+        assert_eq!(leaves(&n), vec![1, 2, 5, 6]);
+        // 2 was split in place: the root is still the vertical split.
+        assert!(matches!(&n, Node::Split { dir: Dir::Vertical, .. }));
+        // A pane in a feed row can't be split on its own: the new pane goes beside everything.
+        let n = n.attach(6, Node::Leaf(9), Dir::Horizontal, 0.5);
+        assert_eq!(leaves(&n), vec![1, 2, 5, 6, 9]);
+        assert!(matches!(&n, Node::Split { dir: Dir::Horizontal, b, .. } if matches!(**b, Node::Leaf(9))));
+        // Missing target: same.
+        let n = Node::Leaf(1).attach(42, Node::Leaf(2), Dir::Horizontal, 0.5);
+        assert_eq!(leaves(&n), vec![1, 2]);
     }
 
     #[test]

@@ -32,6 +32,26 @@ struct Tab {
     focused: PaneId,
     /// When set, only this pane is shown, filling the tab.
     zoom: Option<PaneId>,
+    /// 0: the tab is in the main window. Otherwise the id of its own OS window (a tab moved out of the main
+    /// window lives there alone; the main tab bar leaves it out).
+    win: u64,
+    /// That window's outer position and inner size [x, y, w, h], saved with the layout so it comes back in place.
+    win_rect: Option<[f32; 4]>,
+}
+
+impl Tab {
+    fn new(name: String, root: Node, focused: PaneId) -> Self {
+        Tab { name, title: None, root, focused, zoom: None, win: 0, win_rect: None }
+    }
+}
+
+/// Where the pane menu (or its shortcut) moves a pane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PaneMove {
+    NewTab,
+    NewWindow,
+    /// Into the tab with this index, beside its focused pane.
+    ToTab(usize),
 }
 
 /// What one pane contributes to the status strip under its tab.
@@ -154,6 +174,21 @@ pub struct App {
     update_relaunching: bool,
     /// Saved layout to rebuild in a fresh daemon (after an update that restarted sessions).
     restore_from: Option<Value>,
+    /// Id for the next tab moved into its own window.
+    next_win: u64,
+    /// Where each open tab window was first placed: its builder must not change while it is open (egui would
+    /// move the window back), so the live geometry goes to `Tab::win_rect` instead.
+    win_spawn: HashMap<u64, Option<[f32; 4]>>,
+    /// The window whose keys are being handled (0: the main window): shortcuts act on its tab.
+    key_win: u64,
+    /// A pane menu choice made this frame, applied after drawing.
+    pane_move: Option<(PaneId, PaneMove)>,
+    /// Tab windows to return to the main window (their "Back" button or close box), applied after drawing.
+    win_back: Vec<u64>,
+    /// Dev mode: the window `scut ctl` input goes to (0: main), its pending synthetic events, frames drawn per window.
+    dev_win: u64,
+    dev_win_input: VecDeque<Vec<egui::Event>>,
+    dev_frames: HashMap<u64, u64>,
 }
 
 /// Ids of subagent feed windows (not backed by a shell) live far above daemon pane ids.
@@ -258,6 +293,14 @@ impl App {
             update_when_idle: false,
             update_relaunching: false,
             restore_from,
+            next_win: 1,
+            win_spawn: HashMap::new(),
+            key_win: 0,
+            pane_move: None,
+            win_back: Vec::new(),
+            dev_win: 0,
+            dev_win_input: VecDeque::new(),
+            dev_frames: HashMap::new(),
         };
         if let Some(e) = &err {
             let _ = std::fs::create_dir_all(crate::proto::base_dir());
@@ -376,7 +419,7 @@ impl App {
             .filter_map(|t| {
                 let mut root = serde_json::from_value::<Node>(t["root"].clone()).ok()?;
                 root.map_ids(&map);
-                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map) }))
+                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map), "win": t["win"], "win_rect": t["win_rect"] }))
             })
             .collect();
         let detached: Vec<Value> = saved["docs"].as_array().into_iter().flatten().filter(|d| d["detached"].as_bool() == Some(true)).cloned().collect();
@@ -438,9 +481,13 @@ impl App {
             }
             let name = t["name"].as_str().unwrap_or("shell").to_string();
             let title = t["title"].as_str().map(String::from);
-            self.tabs.push(Tab { name, title, root, focused, zoom });
+            // Layouts from before tab windows have no "win": the tab is in the main window.
+            let (win, win_rect) = saved_window(t);
+            self.next_win = self.next_win.max(win + 1);
+            self.tabs.push(Tab { name, title, root, focused, zoom, win, win_rect });
         }
         self.active = (ws["active"].as_u64().unwrap_or(0) as usize).min(self.tabs.len().saturating_sub(1));
+        self.fix_active();
         for pair in ws["anchors"].as_array().into_iter().flatten() {
             if let (Some(k), Some(v)) = (pair[0].as_u64(), pair[1].as_u64()) {
                 if self.tab_of(k).is_some() && self.tab_of(v).is_some() {
@@ -456,7 +503,7 @@ impl App {
         let mut stray: Vec<PaneId> = self.panes.keys().copied().filter(|id| !placed.contains(id)).collect();
         stray.sort();
         for id in stray {
-            self.tabs.push(Tab { name: "recovered".into(), title: None, root: Node::Leaf(id), focused: id, zoom: None });
+            self.tabs.push(Tab::new("recovered".into(), Node::Leaf(id), id));
         }
     }
 
@@ -478,7 +525,14 @@ impl App {
             })
             .collect();
         serde_json::json!({
-            "tabs": self.tabs.iter().map(|t| serde_json::json!({ "name": t.name, "title": t.title, "root": t.root, "focused": t.focused, "zoom": t.zoom })).collect::<Vec<_>>(),
+            "tabs": self.tabs.iter().map(|t| {
+                let mut v = serde_json::json!({ "name": t.name, "title": t.title, "root": t.root, "focused": t.focused, "zoom": t.zoom });
+                if t.win != 0 {
+                    v["win"] = t.win.into();
+                    v["win_rect"] = serde_json::json!(t.win_rect);
+                }
+                v
+            }).collect::<Vec<_>>(),
             "active": self.active,
             "panes": panes,
             "feeds": self.feeds.iter().map(|(id, f)| serde_json::json!({ "id": id, "parent": f.parent, "agent_id": f.agent_id })).collect::<Vec<_>>(),
@@ -513,7 +567,7 @@ impl App {
     fn new_tab(&mut self, claude: bool) {
         if let Some(id) = self.spawn_pane(claude.then_some("claude"), claude, None) {
             let name = if claude { "claude".to_string() } else { format!("shell {}", self.tabs.len() + 1) };
-            self.tabs.push(Tab { name, title: None, root: Node::Leaf(id), focused: id, zoom: None });
+            self.tabs.push(Tab::new(name, Node::Leaf(id), id));
             self.active = self.tabs.len() - 1;
         }
     }
@@ -530,10 +584,140 @@ impl App {
     }
 
     fn split_focused(&mut self, dir: Dir, claude: bool) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let ti = self.cur_tab();
+        let Some(tab) = self.tabs.get(ti) else { return };
         let target = tab.focused;
         if let Some(id) = self.split_pane(target, dir, 0.5, claude.then_some("claude"), claude, None) {
-            self.tabs[self.active].focused = id;
+            self.tabs[ti].focused = id;
+        }
+    }
+
+    /// The tab keyboard actions apply to: the one in the window whose keys are being handled.
+    fn cur_tab(&self) -> usize {
+        if self.key_win == 0 { self.active } else { self.win_tab(self.key_win).unwrap_or(self.active) }
+    }
+
+    /// The tab shown in window `win` (not the main window).
+    fn win_tab(&self, win: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.win == win && win != 0)
+    }
+
+    fn tab_wins(&self) -> Vec<u64> {
+        self.tabs.iter().map(|t| t.win).collect()
+    }
+
+    /// Keep `active` on a tab of the main window (tabs in their own windows are not in its tab bar).
+    fn fix_active(&mut self) {
+        if let Some(i) = nearest_main(&self.tab_wins(), self.active) {
+            self.active = i;
+        }
+    }
+
+    /// Bring a tab into view: switch to it in the main window, or raise its own window.
+    fn show_tab(&mut self, ti: usize) {
+        match self.tabs.get(ti).map(|t| t.win) {
+            Some(0) => self.active = ti,
+            Some(w) if !self.dev => self.ctx.send_viewport_cmd_to(term_viewport(w), egui::ViewportCommand::Focus),
+            _ => {}
+        }
+    }
+
+    /// Subagent feeds of `id` in its tab: they move with it.
+    fn followers(&self, id: PaneId, ti: usize) -> Vec<PaneId> {
+        let mut v: Vec<PaneId> = self.feeds.iter().filter(|(f, x)| x.parent == id && self.tabs[ti].root.contains(**f)).map(|(f, _)| *f).collect();
+        v.sort();
+        v
+    }
+
+    /// Move pane `id` (with its subagent feeds) out of its tab, keeping its shell running: into a new tab, a new
+    /// window, or beside the focused pane of another tab. A lone pane moving to a new window takes its tab along.
+    fn move_pane(&mut self, id: PaneId, to: PaneMove) {
+        let Some(ti) = self.tab_of(id) else { return };
+        let fol = self.followers(id, ti);
+        let mut leaves = Vec::new();
+        self.tabs[ti].root.leaves(&mut leaves);
+        let alone = leaves.len() == 1 + fol.len();
+        match to {
+            PaneMove::NewTab if alone => return,
+            PaneMove::NewWindow if alone => return self.tab_to_window(ti),
+            PaneMove::ToTab(d) if d == ti || d >= self.tabs.len() => return,
+            _ => {}
+        }
+        let root = std::mem::replace(&mut self.tabs[ti].root, Node::Leaf(id));
+        let (rest, moved) = root.take_out(id, &fol);
+        let mut dst = match to {
+            PaneMove::ToTab(d) => Some(d),
+            _ => None,
+        };
+        match rest {
+            Some(rest) => {
+                let tab = &mut self.tabs[ti];
+                let mut lv = Vec::new();
+                rest.leaves(&mut lv);
+                if !lv.contains(&tab.focused) {
+                    tab.focused = lv[0];
+                }
+                tab.zoom = tab.zoom.filter(|z| lv.contains(z));
+                tab.root = rest;
+            }
+            None => {
+                // Only reachable when moving into another tab: the emptied tab goes away.
+                self.tabs.remove(ti);
+                if ti < self.active {
+                    self.active -= 1;
+                }
+                dst = dst.map(|d| if d > ti { d - 1 } else { d });
+            }
+        }
+        // A side anchor that stays behind (a `scut ctl run` pane) no longer applies.
+        if self.side_anchor.get(&id).is_some_and(|a| !fol.contains(a)) {
+            self.side_anchor.remove(&id);
+        }
+        let name = self.panes.get(&id).map(|p| p.label.clone()).unwrap_or_else(|| "shell".into());
+        match (to, dst) {
+            (PaneMove::NewTab, _) => {
+                let at = (ti + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::new(name, moved, id));
+                // From the main window the new tab comes forward; from a tab window it waits in the main tab bar.
+                if self.tabs[ti].win == 0 {
+                    self.active = at;
+                } else if at <= self.active {
+                    self.active += 1;
+                }
+            }
+            (PaneMove::NewWindow, _) => {
+                let mut t = Tab::new(name, moved, id);
+                t.win = self.next_win;
+                self.next_win += 1;
+                self.tabs.push(t);
+            }
+            (PaneMove::ToTab(_), Some(d)) => {
+                let tab = &mut self.tabs[d];
+                let root = std::mem::replace(&mut tab.root, Node::Leaf(id));
+                tab.root = root.attach(tab.focused, moved, Dir::Horizontal, 0.5);
+                tab.focused = id;
+                tab.zoom = None;
+                self.show_tab(d);
+            }
+            _ => {}
+        }
+        self.fix_active();
+    }
+
+    /// Move a whole tab into its own window.
+    fn tab_to_window(&mut self, ti: usize) {
+        let Some(t) = self.tabs.get_mut(ti).filter(|t| t.win == 0) else { return };
+        t.win = self.next_win;
+        self.next_win += 1;
+        self.renaming = None;
+        self.fix_active();
+    }
+
+    /// Put a tab window's tab back into the main window's tab bar (its window closes).
+    fn win_to_main(&mut self, win: u64) {
+        if let Some(ti) = self.win_tab(win) {
+            self.tabs[ti].win = 0;
+            self.active = ti;
         }
     }
 
@@ -581,7 +765,7 @@ impl App {
                 let mut leaves = Vec::new();
                 root.leaves(&mut leaves);
                 let focused = if leaves.contains(&tab.focused) { tab.focused } else { leaves[0] };
-                self.tabs.insert(ti, Tab { name: tab.name, title: tab.title, root, focused, zoom: tab.zoom.filter(|z| *z != id) });
+                self.tabs.insert(ti, Tab { root, focused, zoom: tab.zoom.filter(|z| *z != id), ..tab });
             }
             None => {
                 if ti < self.active {
@@ -590,6 +774,7 @@ impl App {
             }
         }
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.fix_active();
     }
 
     /// Open a link Ctrl+clicked in pane `pane`: web and mailto links in the default browser / mail app, .md and
@@ -645,7 +830,7 @@ impl App {
                     self.ctx.send_viewport_cmd_to(doc_viewport(id), egui::ViewportCommand::Focus);
                 }
             } else if let Some(ti) = self.tab_of(id) {
-                self.active = ti;
+                self.show_tab(ti);
             }
             return;
         }
@@ -814,7 +999,7 @@ impl App {
             None => match self.tabs.get(self.active) {
                 Some(t) => (self.active, t.focused),
                 None => {
-                    self.tabs.push(Tab { name: "docs".into(), title: None, root: Node::Leaf(id), focused: id, zoom: None });
+                    self.tabs.push(Tab::new("docs".into(), Node::Leaf(id), id));
                     self.active = self.tabs.len() - 1;
                     return;
                 }
@@ -835,7 +1020,7 @@ impl App {
             tab.root = Node::Split { dir: Dir::Horizontal, ratio: 0.55, a: Box::new(old), b: Box::new(Node::Leaf(id)) };
         }
         tab.zoom = None;
-        self.active = ti;
+        self.show_tab(ti);
     }
 
     fn doc_action(&mut self, id: PaneId, action: DocAction) {
@@ -897,13 +1082,14 @@ impl App {
 
     fn focus_pane(&mut self, id: PaneId) {
         if let Some(ti) = self.tab_of(id) {
-            self.active = ti;
             self.tabs[ti].focused = id;
+            self.show_tab(ti);
         }
     }
 
     fn cycle_focus(&mut self, delta: i32) {
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let ti = self.cur_tab();
+        let Some(tab) = self.tabs.get_mut(ti) else { return };
         let mut leaves = Vec::new();
         tab.root.leaves(&mut leaves);
         let i = leaves.iter().position(|&l| l == tab.focused).unwrap_or(0) as i32;
@@ -1000,13 +1186,15 @@ impl App {
     /// Run the shortcuts pressed this frame (bindings from `keys`), before the terminal sees the keys.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // keys.json: a stat every couple of seconds while focused (dev windows are never focused), no parsing.
-        let focused = self.dev || ctx.input(|i| i.focused);
-        if let Some(issues) = self.keys.poll(focused) {
-            let mut issues = issues;
-            if issues.is_empty() {
-                issues.push(format!("Shortcuts reloaded from {}", self.keys.path().display()));
+        // (Tab windows only run the bindings: the main window does the watching.)
+        if self.key_win == 0 {
+            let focused = self.dev || ctx.input(|i| i.focused);
+            if let Some(mut issues) = self.keys.poll(focused) {
+                if issues.is_empty() {
+                    issues.push(format!("Shortcuts reloaded from {}", self.keys.path().display()));
+                }
+                self.key_notices(issues);
             }
-            self.key_notices(issues);
         }
         // While the notes editor has the keyboard, keys meant for the program stay with the editor.
         let notes_focus = ctx.memory(|m| m.has_focus(notes::edit_id()) || m.has_focus(rename_id()));
@@ -1042,7 +1230,11 @@ impl App {
     }
 
     fn run_key_action(&mut self, ctx: &egui::Context, chord: Chord, action: KeyAction) {
-        let n = self.tabs.len();
+        // Tab switching is about the main window's tab bar; in a tab window it does nothing.
+        let main = if self.key_win == 0 { main_tabs(&self.tab_wins()) } else { Vec::new() };
+        let n = main.len();
+        let pos = main.iter().position(|&i| i == self.active).unwrap_or(0);
+        let cur = self.cur_tab();
         match action {
             KeyAction::NewTab => self.new_tab(false),
             KeyAction::NewClaudeTab => self.new_tab(true),
@@ -1050,7 +1242,7 @@ impl App {
             KeyAction::SplitStacked => self.split_focused(Dir::Vertical, false),
             KeyAction::SplitClaude => self.split_focused(Dir::Horizontal, true),
             KeyAction::Close => {
-                if let Some(t) = self.tabs.get(self.active) {
+                if let Some(t) = self.tabs.get(cur) {
                     let f = t.focused;
                     self.close_pane(f);
                 }
@@ -1061,7 +1253,7 @@ impl App {
                         c.shutdown_daemon();
                     }
                     forget_layout();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 } else {
                     self.quit_armed = Some(Instant::now());
                     let pane = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
@@ -1073,19 +1265,36 @@ impl App {
             KeyAction::ToggleFeeds => self.auto_feed = !self.auto_feed,
             KeyAction::JumpAttention => self.jump_attention(),
             KeyAction::Zoom => {
-                if let Some(t) = self.tabs.get_mut(self.active) {
+                if let Some(t) = self.tabs.get_mut(cur) {
                     t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
                 }
             }
-            KeyAction::NextTab if n > 0 => self.active = (self.active + 1) % n,
-            KeyAction::PrevTab if n > 0 => self.active = (self.active + n - 1) % n,
+            KeyAction::PaneToTab => {
+                if let Some(f) = self.tabs.get(cur).map(|t| t.focused) {
+                    self.move_pane(f, PaneMove::NewTab);
+                }
+            }
+            KeyAction::PaneToWindow => {
+                let Some(t) = self.tabs.get(cur) else { return };
+                let mut lv = Vec::new();
+                t.root.leaves(&mut lv);
+                let (f, win) = (t.focused, t.win);
+                // A tab window holding just this pane (and its feeds): the shortcut toggles it back.
+                if win != 0 && lv.len() == 1 + self.followers(f, cur).len() {
+                    self.win_to_main(win);
+                } else {
+                    self.move_pane(f, PaneMove::NewWindow);
+                }
+            }
+            KeyAction::NextTab if n > 0 => self.active = main[(pos + 1) % n],
+            KeyAction::PrevTab if n > 0 => self.active = main[(pos + n - 1) % n],
             // Like a browser: a tab number past the last tab does nothing.
-            KeyAction::Tab(k) if (k as usize) <= n => self.active = k as usize - 1,
-            KeyAction::LastTab if n > 0 => self.active = n - 1,
+            KeyAction::Tab(k) if (k as usize) <= n => self.active = main[k as usize - 1],
+            KeyAction::LastTab if n > 0 => self.active = main[n - 1],
             KeyAction::NextPane => self.cycle_focus(1),
             KeyAction::PrevPane => self.cycle_focus(-1),
             KeyAction::Send => {
-                let target = self.tabs.get(self.active).map(|t| t.focused);
+                let target = self.tabs.get(cur).map(|t| t.focused);
                 if let Some(p) = target.and_then(|id| self.panes.get(&id)) {
                     let m = Modifiers { ctrl: chord.ctrl, shift: chord.shift, alt: chord.alt, command: chord.ctrl, mac_cmd: false };
                     if let Some(b) = view::pane_key_bytes(p, chord.key, m) {
@@ -1275,13 +1484,18 @@ impl App {
                     }
                 }
             }
-            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" if self.dev => self.dev_cmd(parent, cmd, &args),
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" if self.dev => {
+                // Commands act in the window picked with `win` (the main window by default).
+                self.key_win = self.dev_win;
+                self.dev_cmd(parent, cmd, &args);
+                self.key_win = 0;
+            }
             _ => {}
         }
     }
 
     fn dev_cmd(&mut self, pane: PaneId, cmd: &str, args: &[String]) {
-        let target = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(pane);
+        let target = self.tabs.get(self.cur_tab()).map(|t| t.focused).unwrap_or(pane);
         match cmd {
             "send" => {
                 if let Some(p) = self.panes.get(&target) {
@@ -1333,7 +1547,8 @@ impl App {
                 }
             }
             "zoom" => {
-                if let Some(t) = self.tabs.get_mut(self.active) {
+                let cur = self.cur_tab();
+                if let Some(t) = self.tabs.get_mut(cur) {
                     t.zoom = if t.zoom.is_some() { None } else { Some(t.focused) };
                 }
             }
@@ -1375,7 +1590,7 @@ impl App {
                         }),
                         _ => {}
                     }
-                    self.dev_input.push_back(batch);
+                    self.dev_push(batch);
                 }
                 self.ctx.request_repaint();
             }
@@ -1385,7 +1600,7 @@ impl App {
                 let Some(spec) = args.first().map(|s| s.to_ascii_lowercase().replace('-', "+")) else { return };
                 if spec == "ctrl+c" {
                     // What egui turns Ctrl+C into.
-                    self.dev_input.push_back(vec![egui::Event::Copy]);
+                    self.dev_push(vec![egui::Event::Copy]);
                     self.ctx.request_repaint();
                     return;
                 }
@@ -1397,8 +1612,8 @@ impl App {
                     k => k,
                 };
                 let key = |pressed| egui::Event::Key { key: logical, physical_key: Some(c.key), pressed, repeat: false, modifiers };
-                self.dev_input.push_back(vec![egui::Event::ModifiersChanged(modifiers), key(true)]);
-                self.dev_input.push_back(vec![key(false), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+                self.dev_push(vec![egui::Event::ModifiersChanged(modifiers), key(true)]);
+                self.dev_push(vec![key(false), egui::Event::ModifiersChanged(Modifiers::NONE)]);
                 self.ctx.request_repaint();
             }
             "edit_keys" => self.edit_keys(),
@@ -1406,7 +1621,7 @@ impl App {
             // (the terminal pane or the notes editor). KEY: enter, tab, shift-tab, esc, backspace, left, right, up, down, home, end.
             "type" | "paste" => {
                 let text = args.join(" ");
-                self.dev_input.push_back(vec![if cmd == "type" { egui::Event::Text(text) } else { egui::Event::Paste(text) }]);
+                self.dev_push(vec![if cmd == "type" { egui::Event::Text(text) } else { egui::Event::Paste(text) }]);
                 self.ctx.request_repaint();
             }
             "press" => {
@@ -1425,8 +1640,8 @@ impl App {
                     _ => return,
                 };
                 let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
-                self.dev_input.push_back(vec![ev(true)]);
-                self.dev_input.push_back(vec![ev(false)]);
+                self.dev_push(vec![ev(true)]);
+                self.dev_push(vec![ev(false)]);
                 self.ctx.request_repaint();
             }
             // notes FILE: the notes' file path, whether the editor has focus, and the text.
@@ -1457,7 +1672,62 @@ impl App {
             "close" => self.close_pane(target),
             "split_h" => self.split_focused(Dir::Horizontal, false),
             "split_v" => self.split_focused(Dir::Vertical, false),
+            // move_pane <tab|window|N>: the focused pane to a new tab, a new window, or into tab N (0-based).
+            "move_pane" => {
+                let to = match args.first().map(String::as_str) {
+                    Some("tab") => PaneMove::NewTab,
+                    Some("window") => PaneMove::NewWindow,
+                    Some(n) => match n.parse() {
+                        Ok(i) => PaneMove::ToTab(i),
+                        Err(_) => return,
+                    },
+                    None => return,
+                };
+                self.move_pane(target, to);
+            }
+            // move_tab: the current tab into its own window.
+            "move_tab" => self.tab_to_window(self.cur_tab()),
+            // win <main|last|ID>: later commands act in that window.
+            "win" => {
+                self.dev_win = match args.first().map(String::as_str) {
+                    Some("last") => self.tabs.iter().map(|t| t.win).max().unwrap_or(0),
+                    Some(n) => n.parse().unwrap_or(0),
+                    None => 0,
+                };
+            }
+            // back: the window picked with `win` returns to the main window (its Back button / close box).
+            "back" => {
+                self.win_back.push(self.dev_win);
+                self.dev_win = 0;
+                self.ctx.request_repaint();
+            }
+            // state FILE: tabs, windows and frames drawn per window, as JSON.
+            "state" => {
+                if let Some(file) = args.first() {
+                    let tabs: Vec<Value> = self
+                        .tabs
+                        .iter()
+                        .map(|t| {
+                            let mut lv = Vec::new();
+                            t.root.leaves(&mut lv);
+                            serde_json::json!({ "label": self.tab_label(t), "win": t.win, "win_rect": t.win_rect, "panes": lv, "focused": t.focused })
+                        })
+                        .collect();
+                    let frames: serde_json::Map<String, Value> = self.dev_frames.iter().map(|(w, n)| (w.to_string(), (*n).into())).collect();
+                    let v = serde_json::json!({ "active": self.active, "tabs": tabs, "frames": frames, "dev_win": self.dev_win });
+                    let _ = std::fs::write(file, v.to_string());
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Queue synthetic input for the window picked with `scut ctl win`.
+    fn dev_push(&mut self, batch: Vec<egui::Event>) {
+        if self.dev_win == 0 {
+            self.dev_input.push_back(batch);
+        } else {
+            self.dev_win_input.push_back(batch);
         }
     }
 
@@ -1511,9 +1781,13 @@ impl App {
             let mut close_tab = None;
             let mut rename: Option<(usize, Option<String>)> = None; // (tab, new title or None to reset)
             let mut start_rename = None;
+            let mut to_window = None;
             let mut leaves = Vec::new();
             let mut segs = Vec::new();
             for (i, tab) in self.tabs.iter().enumerate() {
+                if tab.win != 0 {
+                    continue; // shown in its own window
+                }
                 if let Some((_, text)) = self.renaming.as_mut().filter(|(r, _)| *r == i) {
                     let ed = ui.add(egui::TextEdit::singleline(text).id(rename_id()).desired_width(140.0).hint_text("tab name"));
                     if !ed.has_focus() && !ed.lost_focus() {
@@ -1560,6 +1834,10 @@ impl App {
                     if tab.title.is_some() && ui.button("Name after folder").clicked() {
                         rename = Some((i, None));
                     }
+                    ui.separator();
+                    if ui.button("⧉ Move to new window").on_hover_text("The tab gets its own window; its sessions keep running.").clicked() {
+                        to_window = Some(i);
+                    }
                 });
                 if i == self.active && self.tabs.len() > 1 {
                     if ui.small_button("×").on_hover_text("Close tab (middle-click also works)").clicked() {
@@ -1580,6 +1858,9 @@ impl App {
                 let current = self.tabs.get(i).map(|t| self.tab_label(t)).unwrap_or_default();
                 self.renaming = Some((i, current));
             }
+            if let Some(i) = to_window {
+                self.tab_to_window(i);
+            }
             if let Some(i) = close_tab {
                 self.renaming = None;
                 let mut ids = Vec::new();
@@ -1591,6 +1872,7 @@ impl App {
             if ui.small_button("+").on_hover_ui(|ui| key_hint(ui, &self.keys, "New tab", KeyAction::NewTab)).clicked() {
                 self.new_tab(false);
             }
+            self.windows_button(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("?").on_hover_text("Keyboard shortcuts").clicked() {
                     self.show_help = !self.show_help;
@@ -1739,6 +2021,8 @@ impl App {
                     ("Shift+drag / Shift+right-click", "Select / paste in apps that take the mouse (Claude Code)"),
                     ("scut open FILE", "View a .md / .html file (or drop it on the window)"),
                     ("📄 on a Claude pane", "Pick a .md / .html file Claude wrote in that chat"),
+                    ("Click a pane's name tag", "Pane menu: move it to a new tab, a new window or another tab"),
+                    ("Right-click a tab", "Rename it, or move it to its own window"),
                     ("Ctrl + / −", "Zoom"),
                 ] {
                     ui.label(RichText::new(k).monospace().strong());
@@ -2715,6 +2999,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.fix_active();
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         // The git watcher only runs git while its section is on screen.
         self.git.visible.store(self.show_overview && self.sections.git, std::sync::atomic::Ordering::Relaxed);
@@ -2731,11 +3016,81 @@ impl eframe::App for App {
         let agent_states: HashMap<PaneId, AgentState> = self.panes.keys().filter_map(|id| self.pane_state(*id).map(|s| (*id, s))).collect();
         let frame = egui::Frame::new().fill(view::BG);
         let mut open_links = Vec::new();
+        let main_tab = Some(self.active).filter(|&i| self.tabs.get(i).is_some_and(|t| t.win == 0));
         let docs_out = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, e);
             }
-            let Some(tab) = self.tabs.get_mut(self.active) else { return Vec::new() };
+            match main_tab {
+                Some(ti) => self.tab_ui(ui, ti, &agent_states, t, &mut open_links),
+                None => {
+                    if !self.tabs.is_empty() {
+                        ui.add_space(60.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("Every tab is in its own window.").color(Color32::from_gray(160)));
+                            ui.add_space(6.0);
+                            if ui.button("New tab").clicked() {
+                                self.new_tab(false);
+                            }
+                        });
+                    }
+                    Vec::new()
+                }
+            }
+        });
+        for (id, a) in docs_out.inner {
+            self.doc_action(id, a);
+        }
+        let ctx = ui.ctx().clone();
+        // A docs chip clicked in the main window: its picker opens here.
+        if let Some((pane, chip, on_card)) = self.chip_click.take() {
+            self.toggle_picker(pane, chip, on_card);
+        }
+        if self.picker_win() == 0 {
+            self.doc_picker_ui(&ctx);
+        }
+        self.term_windows(&ctx, &agent_states, t, &mut open_links);
+        self.after_frame(open_links);
+        self.doc_windows(&ctx);
+        self.help_window(&ctx);
+        self.update_window(&ctx);
+        ctrl_wheel_zoom(&ctx);
+    }
+}
+
+impl App {
+    /// Changes asked for while drawing (by the main window or a tab window), applied once nothing is borrowed.
+    fn after_frame(&mut self, open_links: Vec<(PaneId, String)>) {
+        for (id, link) in open_links {
+            self.open_link(id, &link);
+        }
+        for id in std::mem::take(&mut self.pending_close) {
+            self.close_pane(id);
+        }
+        if let Some((id, to)) = self.pane_move.take() {
+            self.move_pane(id, to);
+        }
+        for w in std::mem::take(&mut self.win_back) {
+            self.win_to_main(w);
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    /// The window the document picker belongs to (that of the pane whose chip opened it; 0: main).
+    fn picker_win(&self) -> u64 {
+        match &self.doc_picker {
+            // Opened from the agents panel's card: that is in the main window.
+            Some(pk) if !pk.on_card => self.tab_of(pk.pane).map_or(0, |ti| self.tabs[ti].win),
+            _ => 0,
+        }
+    }
+
+    /// Draw tab `ti`'s panes into `ui` (the main window's central panel, or a tab window). Returns the document
+    /// viewers' toolbar actions; links to open, panes to close and pane-menu choices are collected for later.
+    fn tab_ui(&mut self, ui: &mut Ui, ti: usize, agent_states: &HashMap<PaneId, AgentState>, t: f64, open_links: &mut Vec<(PaneId, String)>) -> Vec<(PaneId, DocAction)> {
+        let mut tags = Vec::new();
+        let doc_actions = {
+            let Some(tab) = self.tabs.get_mut(ti) else { return Vec::new() };
             let rect = ui.available_rect_before_wrap();
             let mut rects = Vec::new();
             match tab.zoom.filter(|z| tab.root.contains(*z)) {
@@ -2781,7 +3136,19 @@ impl eframe::App for App {
                 let rows = ((r.height() - 4.0) / ch).floor() as usize;
                 pane.resize(cols, rows);
                 // A hollow cursor while the notes have the keyboard shows where typing goes.
-                let corner = view::paint(ui, pane, r, focused && !notes_focus, multi, waiting_panes.contains(&id));
+                let (corner, tag) = view::paint(ui, pane, r, focused && !notes_focus, multi, waiting_panes.contains(&id));
+                // The name tag opens the pane menu (left or right click; a right click on the pane itself pastes).
+                if let Some(tag) = tag {
+                    let tr = ui.interact(tag, egui::Id::new(("panetag", id)), Sense::click());
+                    if tr.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_stroke(tag, 6.0, egui::Stroke::new(1.0, Color32::from_gray(190)), egui::StrokeKind::Inside);
+                    }
+                    if tr.clicked() || tr.secondary_clicked() {
+                        new_focus = Some(id);
+                    }
+                    tags.push((id, tr));
+                }
                 if let Some(s) = self.sessions.get(&id).filter(|s| !s.docs.is_empty()) {
                     let c = doc_chip(ui, pos2(corner - 6.0, r.top() + 4.0), egui::Align2::RIGHT_TOP, s.docs.len(), s.docs_unseen(), false, id);
                     if c.clicked() {
@@ -2807,30 +3174,170 @@ impl eframe::App for App {
                 self.pending_close.push(id);
             }
             doc_actions
+        };
+        for (id, tr) in tags {
+            self.pane_menu(id, tr);
+        }
+        doc_actions
+    }
+
+    /// The pane menu, under a pane's name tag: move the pane to a new tab, a new window, or another tab.
+    fn pane_menu(&mut self, id: PaneId, tag: egui::Response) {
+        let toggle = (tag.clicked() || tag.secondary_clicked()).then_some(egui::SetOpenCommand::Toggle);
+        let tag = tag.on_hover_text("Pane menu: move this pane to a new tab or window");
+        let mut choice = None;
+        egui::Popup::menu(&tag).open_memory(toggle).show(|ui| {
+            ui.set_min_width(220.0);
+            let key = |a| self.keys.label(a).unwrap_or_default();
+            if ui.add(egui::Button::new("Move to new tab").shortcut_text(key(KeyAction::PaneToTab))).on_hover_text("Its own tab; the session keeps running").clicked() {
+                choice = Some(PaneMove::NewTab);
+            }
+            if ui.add(egui::Button::new("⧉ Move to new window").shortcut_text(key(KeyAction::PaneToWindow))).on_hover_text("Its own window; the session keeps running").clicked() {
+                choice = Some(PaneMove::NewWindow);
+            }
+            let here = self.tab_of(id);
+            if self.tabs.len() > 1 {
+                ui.menu_button("Move to tab", |ui| {
+                    for (i, t) in self.tabs.iter().enumerate().filter(|(i, _)| Some(*i) != here) {
+                        let label = if t.win != 0 { format!("{} (own window)", self.tab_label(t)) } else { self.tab_label(t) };
+                        if ui.button(label).clicked() {
+                            choice = Some(PaneMove::ToTab(i));
+                        }
+                    }
+                });
+            }
         });
-        for (id, a) in docs_out.inner {
-            self.doc_action(id, a);
+        if let Some(c) = choice {
+            self.pane_move = Some((id, c));
         }
-        for (id, link) in open_links {
-            self.open_link(id, &link);
+    }
+
+    /// "⧉ N" next to the new-tab button while some tabs have their own window: bring one forward or back.
+    fn windows_button(&mut self, ui: &mut Ui) {
+        let n = self.tabs.iter().filter(|t| t.win != 0).count();
+        if n == 0 {
+            return;
         }
-        for id in std::mem::take(&mut self.pending_close) {
-            self.close_pane(id);
+        let (mut show, mut back) = (None, None);
+        ui.menu_button(format!("⧉ {n}"), |ui| {
+            for (i, t) in self.tabs.iter().enumerate().filter(|(_, t)| t.win != 0) {
+                ui.horizontal(|ui| {
+                    if ui.button(self.tab_label(t)).on_hover_text("Bring its window forward").clicked() {
+                        show = Some(i);
+                    }
+                    if ui.small_button("⇱").on_hover_text("Back to the main window").clicked() {
+                        back = Some(t.win);
+                    }
+                });
+            }
+        })
+        .response
+        .on_hover_text("Tabs in their own windows");
+        if let Some(i) = show {
+            self.show_tab(i);
         }
+        if let Some(w) = back {
+            self.win_to_main(w);
+        }
+    }
+
+    /// Tabs moved into their own windows. Immediate viewports: drawn inside the main window's frame with the
+    /// same App state (panes, sessions, input handling), so they cost nothing extra while idle and need no
+    /// shared copies of the terminals; the price is that both windows repaint together.
+    fn term_windows(&mut self, ctx: &egui::Context, agent_states: &HashMap<PaneId, AgentState>, t: f64, open_links: &mut Vec<(PaneId, String)>) {
+        let wins: Vec<u64> = self.tabs.iter().map(|t| t.win).filter(|w| *w != 0).collect();
+        if wins.is_empty() && self.win_spawn.is_empty() {
+            return;
+        }
+        self.win_spawn.retain(|w, _| wins.contains(w));
+        for w in wins {
+            let Some(ti) = self.win_tab(w) else { continue };
+            if !self.win_spawn.contains_key(&w) {
+                // Where it was last time, unless that spot is off every monitor now.
+                let r = self.tabs[ti].win_rect.filter(|r| crate::winstate::on_screen([r[0], r[1]]));
+                self.win_spawn.insert(w, r);
+            }
+            let spawn = self.win_spawn[&w];
+            let size = spawn.map_or([900.0, 600.0], |r| [r[2].max(300.0), r[3].max(200.0)]);
+            let title = format!("{} · scuttle", self.tab_label(&self.tabs[ti]));
+            let mut vb = egui::ViewportBuilder::default().with_title(title).with_icon(self.icon.clone()).with_inner_size(size).with_min_inner_size([300.0, 200.0]);
+            if self.dev {
+                vb = vb.with_active(false).with_position([-3000.0, 140.0]).with_taskbar(false);
+            } else if let Some(r) = spawn {
+                vb = vb.with_position([r[0], r[1]]);
+            }
+            let out = ctx.show_viewport_immediate(term_viewport(w), vb, |ui, _| self.term_window_ui(ui, w, agent_states, t, open_links));
+            for (id, a) in out {
+                self.doc_action(id, a);
+            }
+        }
+    }
+
+    fn term_window_ui(&mut self, ui: &mut Ui, w: u64, agent_states: &HashMap<PaneId, AgentState>, t: f64, open_links: &mut Vec<(PaneId, String)>) -> Vec<(PaneId, DocAction)> {
+        let ctx = ui.ctx().clone();
+        if self.dev {
+            *self.dev_frames.entry(w).or_default() += 1;
+            if self.dev_win == w {
+                if let Some(batch) = self.dev_win_input.pop_front() {
+                    ctx.input_mut(|i| i.events.extend(batch));
+                    ctx.request_repaint();
+                }
+            }
+        }
+        // Closing the window never ends its sessions: the tab goes back to the main window.
+        if ui.input(|i| i.viewport().close_requested()) {
+            self.win_back.push(w);
+        }
+        let (outer, inner, minimized) = ui.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.minimized.unwrap_or(false))
+        });
+        if let (Some(ti), Some(o), Some(i), false) = (self.win_tab(w), outer, inner, minimized) {
+            let r = [o.min.x.round(), o.min.y.round(), i.width().round(), i.height().round()];
+            if self.tabs[ti].win_rect != Some(r) {
+                self.tabs[ti].win_rect = Some(r);
+            }
+        }
+        // Shortcuts pressed in this window act on its tab.
+        self.key_win = w;
+        self.shortcuts(&ctx);
+        self.key_win = 0;
+        let Some(ti) = self.win_tab(w) else { return Vec::new() };
+        let label = self.tab_label(&self.tabs[ti]);
+        let mut back = false;
+        egui::Panel::top(("wintop", w)).show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("⇱ Back to main window").on_hover_text("Put this tab back in the main window (closing this window does too)").clicked() {
+                        back = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        });
+        if back {
+            self.win_back.push(w);
+        }
+        let out = egui::CentralPanel::default().frame(egui::Frame::new().fill(view::BG)).show(ui, |ui| self.tab_ui(ui, ti, agent_states, t, open_links)).inner;
+        // A docs chip clicked in this window: its picker opens here.
         if let Some((pane, chip, on_card)) = self.chip_click.take() {
             self.toggle_picker(pane, chip, on_card);
         }
-        let ctx = ui.ctx().clone();
-        self.doc_picker_ui(&ctx);
-        self.doc_windows(&ctx);
-        self.help_window(&ctx);
-        self.update_window(&ctx);
-        // Ctrl + wheel anywhere but over the notes (they took theirs above): zoom the window a step per notch,
-        // like Ctrl + / Ctrl -.
-        let n = view::take_ctrl_wheel(&ctx);
-        for _ in 0..n.abs() {
-            if n > 0 { egui::gui_zoom::zoom_in(&ctx) } else { egui::gui_zoom::zoom_out(&ctx) }
+        if self.doc_picker.is_some() && self.picker_win() == w {
+            self.doc_picker_ui(&ctx);
         }
+        ctrl_wheel_zoom(&ctx);
+        out
+    }
+}
+
+/// Ctrl + wheel anywhere but over the notes (they take theirs first): zoom a step per notch, like Ctrl + / Ctrl -.
+fn ctrl_wheel_zoom(ctx: &egui::Context) {
+    let n = view::take_ctrl_wheel(ctx);
+    for _ in 0..n.abs() {
+        if n > 0 { egui::gui_zoom::zoom_in(ctx) } else { egui::gui_zoom::zoom_out(ctx) }
     }
 }
 
@@ -3003,6 +3510,31 @@ fn doc_viewport(id: PaneId) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("doc", id))
 }
 
+/// The native window of tab window `win`.
+fn term_viewport(win: u64) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("tabwin", win))
+}
+
+/// Indices of the tabs in the main window (`wins[i]` is tab i's window, 0 = main), in tab-bar order.
+fn main_tabs(wins: &[u64]) -> Vec<usize> {
+    wins.iter().enumerate().filter(|(_, w)| **w == 0).map(|(i, _)| i).collect()
+}
+
+/// The main-window tab to show when `active` may point at a tab in its own window (or past the end): `active`
+/// itself if it can stay, else the nearest main tab before it, else after it. None: no tab is in the main window.
+fn nearest_main(wins: &[u64], active: usize) -> Option<usize> {
+    let a = active.min(wins.len().checked_sub(1)?);
+    (0..=a).rev().chain(a + 1..wins.len()).find(|&i| wins[i] == 0)
+}
+
+/// A saved tab's window: (window id, its [x, y, w, h]). Layouts from before tab windows have neither: (0, None).
+fn saved_window(t: &Value) -> (u64, Option<[f32; 4]>) {
+    let win = t["win"].as_u64().unwrap_or(0);
+    let r = &t["win_rect"];
+    let rect = (0..4).map(|i| r[i].as_f64().map(|v| v as f32)).collect::<Option<Vec<f32>>>().map(|v| [v[0], v[1], v[2], v[3]]);
+    (win, rect.filter(|_| win != 0))
+}
+
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let load = |fonts: &mut egui::FontDefinitions, name: &str, file: &str| -> bool {
@@ -3055,6 +3587,33 @@ fn forget_layout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_stays_on_a_main_window_tab() {
+        // Tabs 1 and 2 are in their own windows.
+        let wins = [0, 3, 4, 0];
+        assert_eq!(main_tabs(&wins), vec![0, 3]);
+        assert_eq!(nearest_main(&wins, 0), Some(0));
+        assert_eq!(nearest_main(&wins, 3), Some(3));
+        assert_eq!(nearest_main(&wins, 2), Some(0), "the nearest one before it");
+        assert_eq!(nearest_main(&[5, 0, 0], 0), Some(1), "else after it");
+        assert_eq!(nearest_main(&wins, 9), Some(3), "past the end");
+        assert_eq!(nearest_main(&[1, 2], 0), None, "every tab has its own window");
+        assert_eq!(nearest_main(&[], 0), None);
+    }
+
+    #[test]
+    fn saved_tab_windows_load_and_old_layouts_still_do() {
+        let old: Value = serde_json::json!({ "name": "shell", "root": { "Leaf": 3 }, "focused": 3 });
+        assert_eq!(saved_window(&old), (0, None));
+        let new: Value = serde_json::json!({ "root": { "Leaf": 3 }, "win": 2, "win_rect": [10.0, 20.0, 900.0, 600.0] });
+        assert_eq!(saved_window(&new), (2, Some([10.0, 20.0, 900.0, 600.0])));
+        // A window that never reported its place yet; a broken rect is dropped, the window kept.
+        assert_eq!(saved_window(&serde_json::json!({ "win": 4, "win_rect": null })), (4, None));
+        assert_eq!(saved_window(&serde_json::json!({ "win": 4, "win_rect": [1, 2] })), (4, None));
+        // A tab of the main window ignores a stray rect.
+        assert_eq!(saved_window(&serde_json::json!({ "win_rect": [1, 2, 3, 4] })), (0, None));
+    }
 
     #[test]
     fn folders_are_shown_short() {

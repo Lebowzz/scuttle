@@ -67,8 +67,8 @@ fn resolve(c: Color, is_fg: bool, bold: bool) -> Color32 {
 }
 
 /// Returns the left edge of what occupies the pane's top-right corner (the name tag, else the pane's right edge),
-/// so the caller can put more there.
-pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool, attention: bool) -> f32 {
+/// so the caller can put more there, and the name tag's rect when one is drawn (it opens the pane menu).
+pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool, attention: bool) -> (f32, Option<Rect>) {
     let (cw, ch) = cell_size(ui);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG);
@@ -214,6 +214,7 @@ pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool
     // Small name tag in the corner when several panes share the tab. Returns its left edge (or the pane's right
     // edge without a tag) so other corner chips can sit beside it.
     let mut tag_left = rect.right();
+    let mut tag_rect = None;
     if show_tag && !pane.label.is_empty() {
         let g = ui.painter().layout_no_wrap(pane.label.clone(), FontId::proportional(11.0), Color32::from_gray(200));
         let size = g.size() + vec2(12.0, 4.0);
@@ -222,9 +223,10 @@ pub fn paint(ui: &mut Ui, pane: &Pane, rect: Rect, focused: bool, show_tag: bool
         ui.painter().rect_filled(tag, 6.0, fill);
         ui.painter().galley(tag.min + vec2(6.0, 2.0), g, Color32::WHITE);
         tag_left = tag.left();
+        tag_rect = Some(tag);
     }
     paint_copied(ui, pane, rect, sel_end);
-    tag_left
+    (tag_left, tag_rect)
 }
 
 /// "Copied" pill after a selection is copied: solid for a moment, then fades out. While it shows it asks for

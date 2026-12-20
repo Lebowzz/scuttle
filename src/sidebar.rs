@@ -1,7 +1,7 @@
 //! Which sections of the agents panel are shown. A user preference, so it lives in the state dir (`sidebar.json`)
 //! rather than in the daemon's workspace: it outlasts the daemon too. Read once at start, written only on a change.
 //!
-//! A hidden section does no work at all: no system sampling, no git polling, no notes IO, no card animation.
+//! A hidden section does no work at all: no system sampling, no git polling, no notes or folder IO, no card animation.
 
 use egui::{Popup, PopupCloseBehavior, RichText, Ui};
 
@@ -16,9 +16,11 @@ pub struct Sections {
     /// Branch list and commit graph.
     pub git: bool,
     pub notes: bool,
+    /// Folder tree of the project.
+    pub files: bool,
 }
 
-const ALL: Sections = Sections { counters: true, stats: true, agents: true, git: true, notes: true };
+const ALL: Sections = Sections { counters: true, stats: true, agents: true, git: true, notes: true, files: true };
 
 fn path() -> std::path::PathBuf {
     crate::proto::base_dir().join("sidebar.json")
@@ -49,12 +51,13 @@ impl Sections {
             "agents" => &mut self.agents,
             "git" => &mut self.git,
             "notes" => &mut self.notes,
+            "files" => &mut self.files,
             _ => return None,
         })
     }
 
     fn hidden(&self) -> Vec<&'static str> {
-        [("counters", self.counters), ("stats", self.stats), ("agents", self.agents), ("git", self.git), ("notes", self.notes)]
+        [("counters", self.counters), ("stats", self.stats), ("agents", self.agents), ("git", self.git), ("notes", self.notes), ("files", self.files)]
             .into_iter()
             .filter(|(_, on)| !on)
             .map(|(n, _)| n)
@@ -68,7 +71,7 @@ impl Sections {
 
     /// Every section hidden: the panel would be empty but for notices.
     pub fn none(&self) -> bool {
-        !(self.counters || self.stats || self.agents || self.git || self.notes)
+        !(self.counters || self.stats || self.agents || self.git || self.notes || self.files)
     }
 
     /// One checkbox per section (the menu stays open, to flip several). Saves right away on a change.
@@ -79,6 +82,7 @@ impl Sections {
         ui.checkbox(&mut self.stats, "System stats");
         ui.checkbox(&mut self.agents, "Agent cards");
         ui.checkbox(&mut self.git, "Git branches and graph");
+        ui.checkbox(&mut self.files, "Files (folder tree)");
         ui.checkbox(&mut self.notes, "Notes");
         ui.separator();
         ui.label(RichText::new("Hidden sections do no work.\nRight-click the panel to get here.").weak().size(11.0));
@@ -103,7 +107,8 @@ impl Sections {
 
     /// The menu on a right-click anywhere in `resp` (a container: its children keep their own clicks).
     pub fn context_menu(&mut self, resp: &egui::Response) {
-        let opening = resp.container_secondary_clicked();
+        // Not when the click opened a child's own menu (a folder in the files section).
+        let opening = resp.container_secondary_clicked() && !Popup::is_any_open(&resp.ctx);
         if !opening && !Popup::is_id_open(&resp.ctx, Popup::default_response_id(resp)) {
             return;
         }
@@ -126,6 +131,6 @@ mod tests {
         assert!(!s.stats && !s.git && s.counters && s.agents && s.notes);
         assert_eq!(s.hidden(), vec!["stats", "git"]);
         assert_eq!(Sections::from_hidden(s.hidden().into_iter()), s);
-        assert!(Sections::from_hidden(["counters", "stats", "agents", "git", "notes"].into_iter()).none());
+        assert!(Sections::from_hidden(["counters", "stats", "agents", "git", "notes", "files"].into_iter()).none());
     }
 }

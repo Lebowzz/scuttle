@@ -80,6 +80,15 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   beside your shell; `.html` files get a readable text preview plus a one-click "open in browser". The ⧉ button
   pops a document out into its own window (⇲ Dock puts it back). Documents reload when the file changes, and
   relative links to other `.md` / `.html` files open in place.
+- **Code viewer:** any other text file (`.rs`, `.py`, `.ts`, `.json`, `.toml`, `.ps1`, `.log`, `.txt`, extension-less…) opens
+  read-only in the same kind of pane, through `scut open`, a drop or the folder view: line numbers, light syntax colouring
+  (a tiny built-in tokenizer: keywords, strings, comments, numbers for ~20 language families), horizontal scrolling,
+  Ctrl+F find (Enter / Shift+Enter step through hits), mouse selection + Ctrl+C. Only the visible lines are laid out;
+  files over 5 MB open truncated, binary files are refused. It follows the file as it changes (a log at its end stays there).
+- **Folder view:** the `Files` section of the agents panel shows the focused project's tree (repo root, else the shell's
+  folder). Click a folder to expand it (read only then), a file to view it; `target`, `node_modules`, `.git` and hidden
+  entries are dimmed. Right-click a folder for `cd here` (into the focused shell), `Open in Explorer` or `Copy path`.
+  Expanded folders are re-read when they change (one stat each every 2 s while visible); collapsed or hidden, it does no IO.
 - **Documents from the chat:** when Claude (or a subagent) writes or edits a `.md` / `.html` file, a `📄 N` chip
   appears on that Claude pane and on its card in the agents panel, highlighted while some were never opened.
   Click it to pick one: `open` shows it beside the pane, `⧉` pops it out into its own window. Up to 20 files per
@@ -92,12 +101,12 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
     laid out in a row beneath it. The lower half shows the project's git graph (branches, merges, tags, HEAD,
     uncommitted changes) when the project is a git repo.
   - Pick what the panel shows with the `⋯` button next to "Agents" (or right-click the panel): counts, system
-    stats, agent cards, git, notes. Hidden parts take no room and do no work (no sampling, no git polling); the
+    stats, agent cards, git, files, notes. Hidden parts take no room and do no work (no sampling, no git polling); the
     choice is remembered.
   - A live feed window opens for every subagent, side by side in a strip under the parent pane.
   - "Needs you" banner + tab highlight when a permission prompt is waiting (`Ctrl+Shift+J` jumps to it).
 - **For Claude to use** (on PATH inside the terminal as `scut`):
-  `scut open <file.md|file.html>`, `scut ctl run --name dev <cmd>` (side pane), `scut ctl split [h|v] [cmd]`, `scut ctl notify "msg"`, `scut ctl title "x"`.
+  `scut open <file>`, `scut ctl run --name dev <cmd>` (side pane), `scut ctl split [h|v] [cmd]`, `scut ctl notify "msg"`, `scut ctl title "x"`.
 
 ## Shortcuts
 

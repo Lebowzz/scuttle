@@ -1,6 +1,6 @@
 [package]
 name = "scuttle-setup"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "Installer for Scuttle (per-user, no admin rights)"
 license-file = "../LICENSE"

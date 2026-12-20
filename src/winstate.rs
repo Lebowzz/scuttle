@@ -32,7 +32,7 @@ pub fn load() -> Geometry {
 }
 
 /// A saved corner on a monitor that is no longer there would open the window out of sight.
-fn on_screen(p: [f32; 2]) -> bool {
+pub(crate) fn on_screen(p: [f32; 2]) -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetSystemMetrics(index: i32) -> i32;

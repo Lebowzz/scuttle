@@ -38,6 +38,11 @@ pub enum Action {
     LastTab,
     NextPane,
     PrevPane,
+    /// Move the focused pane out of its tab into a new tab (its shell keeps running).
+    PaneToTab,
+    /// Move the focused pane (the whole tab when it is alone) into a new window; in such a window, a lone pane
+    /// goes back to the main window.
+    PaneToWindow,
     /// Give the key to the program in the focused pane.
     Send,
 }
@@ -56,6 +61,8 @@ const ACTIONS: &[(&str, Action, &str)] = &[
     ("last_tab", Action::LastTab, "Last tab"),
     ("next_pane", Action::NextPane, "Next pane"),
     ("prev_pane", Action::PrevPane, "Previous pane"),
+    ("pane_to_tab", Action::PaneToTab, "Move the pane to a new tab"),
+    ("pane_to_window", Action::PaneToWindow, "Move the pane (or lone tab) to a new window / back"),
     ("toggle_panel", Action::TogglePanel, "Toggle agents panel"),
     ("toggle_feeds", Action::ToggleFeeds, "Toggle automatic subagent feeds"),
     ("jump_attention", Action::JumpAttention, "Jump to the agent that needs you"),
@@ -90,6 +97,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("ctrl+shift+j", "jump_attention"),
     ("ctrl+shift+z", "zoom"),
     ("ctrl+shift+q", "quit_all"),
+    ("ctrl+shift+b", "pane_to_tab"),
+    ("ctrl+shift+m", "pane_to_window"),
     ("alt+right", "next_pane"),
     ("alt+down", "next_pane"),
     ("alt+left", "prev_pane"),
@@ -473,6 +482,8 @@ mod tests {
         assert_eq!(act(&b, "ctrl+shift+5"), Some(Action::Send));
         assert_eq!(act(&b, "ctrl+shift+n"), Some(Action::NewClaudeTab));
         assert_eq!(act(&b, "ctrl+shift+tab"), Some(Action::PrevTab));
+        assert_eq!(act(&b, "ctrl+shift+b"), Some(Action::PaneToTab));
+        assert_eq!(act(&b, "ctrl+shift+m"), Some(Action::PaneToWindow));
     }
 
     #[test]

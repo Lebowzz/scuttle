@@ -76,6 +76,14 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   their default app.
   Box-drawing and block characters are drawn procedurally so lines and Claude's logo are seamless.
 - **Multiplexer:** tabs, side-by-side and stacked splits with draggable dividers, pane zoom, pane name tags.
+  Click a pane's name tag (shown when a tab has several panes) for its menu: **Move to new tab**, **Move to new
+  window**, or **Move to tab ▸** another tab (also a tab in its own window, so panes move both ways). The shell or
+  Claude session keeps running untouched; its subagent feeds move with it.
+- **More windows:** right-click a tab > **Move to new window** (or `Ctrl+Shift+M` on a lone pane) gives it its own
+  OS window: a full terminal (typing, mouse, scrolling, selection, shortcuts, Claude state). **⇱ Back to main
+  window** in that window, `Ctrl+Shift+M` there, or just closing it puts the tab back in the main window: closing
+  never ends its sessions. The `⧉ N` button next to `+` lists these windows. They are saved with the layout, so
+  they reopen in place after closing Scuttle or a reboot.
 - **Document viewer:** `scut open notes.md` (or drop a file on the window) shows rendered markdown in a pane
   beside your shell; `.html` files get a readable text preview plus a one-click "open in browser". The ⧉ button
   pops a document out into its own window (⇲ Dock puts it back). Documents reload when the file changes, and
@@ -116,6 +124,8 @@ Ctrl+Shift+T sends Ctrl+T, Ctrl+Shift+W sends Ctrl+W, Ctrl+Shift+1…9 send Ctrl
 | Ctrl+Shift+D / E | Split side by side / stacked |
 | Ctrl+Shift+A | Split running Claude |
 | Ctrl+Shift+Z | Zoom focused pane |
+| Ctrl+Shift+B | Move the focused pane to a new tab |
+| Ctrl+Shift+M | Move the focused pane (a lone pane: its tab) to a new window; in that window, back |
 | Ctrl+Shift+Q (twice) | Quit and end all sessions |
 | Ctrl+Shift+O | Toggle agents panel |
 | Ctrl+Shift+F | Toggle automatic subagent feeds |
@@ -123,6 +133,8 @@ Ctrl+Shift+T sends Ctrl+T, Ctrl+Shift+W sends Ctrl+W, Ctrl+Shift+1…9 send Ctrl
 | Alt+Arrows | Move between panes |
 | Ctrl+Shift+T / W / 1…9 | Send Ctrl+T / W / 1…9 to the program |
 | `⋯` / right-click the panel | Show or hide its parts |
+| Click a pane's name tag | Pane menu: move to a new tab / window / another tab |
+| Right-click a tab | Rename, move to a new window |
 | Select with mouse / right-click | Copy (automatic) / paste |
 | Shift+drag / Shift+right-click | Select / paste in apps that use the mouse (Claude Code) |
 | Ctrl+click | Open a link or file |
@@ -153,7 +165,7 @@ Ctrl+Shift key set to `send` arrives as the plain Ctrl key) and moves new tab / 
   needs Ctrl or Alt (F-keys work alone); Ctrl+C / Ctrl+V / Ctrl+X stay copy and paste.
 - **Actions:** `new_tab`, `new_claude_tab`, `split_side_by_side`, `split_stacked`, `split_claude`, `close`,
   `next_tab`, `prev_tab`, `tab_1` … `tab_9`, `last_tab`, `next_pane`, `prev_pane`, `toggle_panel`, `toggle_feeds`,
-  `jump_attention`, `zoom`, `quit_all`, `send`.
+  `jump_attention`, `zoom`, `pane_to_tab`, `pane_to_window`, `quit_all`, `send`.
 - Entries whose name starts with `//` are comments.
 
 ## How the Claude integration works

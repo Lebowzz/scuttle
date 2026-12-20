@@ -2825,6 +2825,12 @@ impl eframe::App for App {
         self.doc_windows(&ctx);
         self.help_window(&ctx);
         self.update_window(&ctx);
+        // Ctrl + wheel anywhere but over the notes (they took theirs above): zoom the window a step per notch,
+        // like Ctrl + / Ctrl -.
+        let n = view::take_ctrl_wheel(&ctx);
+        for _ in 0..n.abs() {
+            if n > 0 { egui::gui_zoom::zoom_in(&ctx) } else { egui::gui_zoom::zoom_out(&ctx) }
+        }
     }
 }
 

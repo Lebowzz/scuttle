@@ -257,7 +257,14 @@ impl Notes {
                 None
             }
         });
-        if let Some(f) = f.map(|f| f.clamp(8.0, 32.0)).filter(|f| *f != self.font) {
+        if let Some(f) = f {
+            self.set_font(f);
+        }
+    }
+
+    fn set_font(&mut self, f: f32) {
+        let f = f.clamp(8.0, 32.0);
+        if f != self.font {
             self.font = f;
             self.prefs_dirty = Some(Instant::now());
             if self.cache.is_some() {
@@ -272,9 +279,17 @@ impl Notes {
             return;
         }
         let area = ui.available_rect_before_wrap();
-        let mine = if self.preview { ui.rect_contains_pointer(area) } else { ui.memory(|m| m.has_focus(edit_id())) };
+        let hovered = ui.rect_contains_pointer(area);
+        let mine = if self.preview { hovered } else { ui.memory(|m| m.has_focus(edit_id())) };
         if mine {
             self.zoom_keys(ui);
+        }
+        // Ctrl + wheel over the notes sizes the notes (elsewhere it zooms the window).
+        if hovered {
+            let n = crate::view::take_ctrl_wheel(ui.ctx());
+            if n != 0 {
+                self.set_font(self.font + n as f32);
+            }
         }
         if self.preview {
             // Every text style scaled with the notes size (unchanged at the default).

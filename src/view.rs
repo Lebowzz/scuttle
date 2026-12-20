@@ -648,12 +648,42 @@ pub fn handle_mouse(ui: &Ui, pane: &Pane, rect: Rect, resp: &egui::Response) -> 
     open
 }
 
+/// Whole Ctrl + mouse-wheel notches this frame (positive = away from you = bigger), taken out of the input so
+/// nothing scrolls with them; touchpad fractions add up across frames.
+pub fn take_ctrl_wheel(ctx: &egui::Context) -> i32 {
+    let n: f32 = ctx.input_mut(|i| {
+        let mut n = 0.0;
+        i.events.retain(|e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.ctrl => {
+                n += match unit {
+                    egui::MouseWheelUnit::Point => delta.y / 50.0,
+                    egui::MouseWheelUnit::Line => delta.y,
+                    egui::MouseWheelUnit::Page => delta.y * 3.0,
+                };
+                false
+            }
+            _ => true,
+        });
+        n
+    });
+    if n == 0.0 {
+        return 0;
+    }
+    let id = egui::Id::new("ctrl-wheel-acc");
+    let acc = ctx.data(|d| d.get_temp::<f32>(id).unwrap_or(0.0)) + n;
+    let whole = acc.trunc();
+    ctx.data_mut(|d| d.insert_temp(id, acc - whole));
+    whole as i32
+}
+
 /// Whole wheel lines this frame (positive = up), accumulating fractions under `acc_id`.
 fn wheel_lines(ui: &Ui, acc_id: egui::Id, ch: f32, rows: f32) -> i32 {
     // Raw wheel events (egui's smoothed delta trickles in over frames). A notch is one Line unit;
     // three terminal lines per notch, like Windows' default.
     let delta: f32 = ui.input(|i| {
         i.events.iter().map(|e| match e {
+            // Ctrl + wheel zooms (see take_ctrl_wheel); it never scrolls the terminal.
+            egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl => 0.0,
             egui::Event::MouseWheel { unit, delta, .. } => match unit {
                 egui::MouseWheelUnit::Point => delta.y / ch,
                 egui::MouseWheelUnit::Line => delta.y * 3.0,

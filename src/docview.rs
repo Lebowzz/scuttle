@@ -1,4 +1,5 @@
-//! Document viewer panes: rendered markdown, and a readable preview of HTML (converted to markdown).
+//! Document viewer panes: rendered markdown, a readable preview of HTML (converted to markdown), and any other text
+//! file as highlighted code (`codeview`).
 //!
 //! A doc lives either in a tab's layout like any pane, or detached in its own native window. It reloads
 //! itself when the file changes on disk, so a file Claude keeps editing stays current.
@@ -9,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Color32, RichText, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer};
 
+use crate::codeview::Code;
 use crate::html2md::{self, Source};
 
-/// File extensions the viewer opens.
+/// Files shown as rendered documents (markdown, HTML); every other file opens as code / text.
 pub fn is_doc(path: &Path) -> bool {
     matches!(ext(path).as_str(), "md" | "markdown" | "mdown" | "mkd" | "html" | "htm" | "xhtml")
 }
@@ -53,6 +55,8 @@ pub struct Doc {
     page_draws_mermaid: bool,
     /// A markdown file the page's scripts load, shown in its place (and watched for changes).
     fetched: Option<(PathBuf, Option<SystemTime>)>,
+    /// Code / plain text: every file that isn't markdown or HTML.
+    code: Option<Box<Code>>,
 }
 
 impl Doc {
@@ -71,6 +75,7 @@ impl Doc {
             source: Source::Static,
             page_draws_mermaid: false,
             fetched: None,
+            code: None,
         };
         d.load();
         d
@@ -82,6 +87,22 @@ impl Doc {
 
     fn load(&mut self) {
         self.modified = mtime(&self.path);
+        if !is_doc(&self.path) {
+            match Code::load(&self.path) {
+                Ok(mut c) => {
+                    if let Some(old) = self.code.as_mut() {
+                        c.adopt_find(old);
+                    }
+                    self.code = Some(Box::new(c));
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.code = None;
+                    self.error = Some(format!("{}: {e}", self.path.display()));
+                }
+            }
+            return;
+        }
         match std::fs::read(&self.path) {
             Ok(bytes) => {
                 let s = String::from_utf8_lossy(&bytes).into_owned();
@@ -144,6 +165,7 @@ impl Doc {
         egui::Frame::new().fill(Color32::from_rgb(0x1a, 0x1c, 0x24)).stroke(egui::Stroke::new(1.0, frame_col)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let html = is_html(&self.path);
+            let code = self.code.is_some();
             let title = self.title();
             let full = self.path.display().to_string();
             let path = &self.path.clone();
@@ -156,8 +178,14 @@ impl Doc {
                     if has_history && ui.small_button("◀").on_hover_text("Back").clicked() {
                         back = true;
                     }
-                    let icon = ui.label(RichText::new(if html { "🌐" } else { "📄" }).size(14.0));
-                    if html {
+                    let icon = if code {
+                        ui.label(RichText::new("</>").monospace().size(11.0).color(Color32::from_rgb(120, 165, 245)))
+                    } else {
+                        ui.label(RichText::new(if html { "🌐" } else { "📄" }).size(14.0))
+                    };
+                    if code {
+                        icon.on_hover_text("Read-only. Ctrl+F finds text; select with the mouse and Ctrl+C to copy.");
+                    } else if html {
                         icon.on_hover_text("HTML is shown as readable text. ↗ opens the full page in your browser.");
                     }
                     ui.label(RichText::new(title).strong().color(Color32::from_gray(230))).on_hover_text(full);
@@ -187,6 +215,14 @@ impl Doc {
                 self.load();
             }
             ui.separator();
+            if let Some(c) = self.code.as_mut() {
+                if let Some(e) = &self.error {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                    return;
+                }
+                c.show(ui, egui::Id::new(("code", key)), focused);
+                return;
+            }
             if html && self.source == Source::Scripted {
                 if self.error.is_none() {
                     scripted_note(ui, path, !self.text.is_empty());
@@ -290,6 +326,27 @@ impl Doc {
                 open_external(&p);
             }
         }
+    }
+}
+
+/// Test runs (SCUTTLE_DEV) never touch the user's clipboard: whatever egui copies (selected text in a viewer, a
+/// text field) goes to `<SCUTTLE_HOME>/dev-copied.txt` instead. Registered as a plugin so it also catches the copy
+/// that label selection makes at the very end of a pass.
+pub struct DevClipboard;
+
+impl egui::Plugin for DevClipboard {
+    fn debug_name(&self) -> &'static str {
+        "dev-clipboard"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        output.platform_output.commands.retain(|c| match c {
+            egui::OutputCommand::CopyText(t) => {
+                let _ = std::fs::write(crate::proto::base_dir().join("dev-copied.txt"), t);
+                false
+            }
+            _ => true,
+        });
     }
 }
 

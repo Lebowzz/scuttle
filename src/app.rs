@@ -14,6 +14,7 @@ use crate::sidebar::Sections;
 use crate::sysstats;
 use crate::claude::{self, ClaudeState, Detected};
 use crate::docview::{self, Doc, DocAction};
+use crate::files::{self, Files, FilesAction};
 use crate::client::Client;
 use crate::integration::Integration;
 use crate::keys::{self, Action as KeyAction, Chord, Keys};
@@ -130,6 +131,8 @@ pub struct App {
     git: gitview::Watcher,
     /// Per-project notes under the git graph.
     notes: Notes,
+    /// Folder tree of the project, above the notes.
+    files: Files,
     sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
@@ -141,7 +144,7 @@ pub struct App {
     show_overview: bool,
     /// Which parts of the agents panel are shown (a saved preference).
     sections: Sections,
-    /// Repository root for the notes while the git section (and its watcher) is off: (directory, root).
+    /// Repository root for the notes and files while the git section (and its watcher) is off: (directory, root).
     notes_root: (String, String),
     auto_feed: bool,
     /// Share of the agents panel (above the notes) given to the agent cards; the git graph gets the rest.
@@ -212,6 +215,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         if std::env::var_os("SCUTTLE_DEV").is_some() {
+            cc.egui_ctx.add_plugin(docview::DevClipboard);
             if let Some(gl) = &cc.gl {
                 use eframe::glow::HasContext;
                 // SAFETY: querying strings from the current GL context.
@@ -264,6 +268,13 @@ impl App {
             quit_armed: None,
             git: gitview::Watcher::start(cc.egui_ctx.clone()),
             notes: Notes::new(),
+            files: {
+                let mut f = Files::new();
+                if std::env::var_os("SCUTTLE_DEV").is_some() {
+                    f.dev_rows = Some(Vec::new());
+                }
+                f
+            },
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
             renaming: None,
@@ -821,7 +832,7 @@ impl App {
         }
     }
 
-    /// Show a markdown / HTML file beside `near` (or bring it forward if it is already open).
+    /// Show a file (markdown / HTML rendered, others as code) beside `near` (or bring it forward if it is already open).
     fn open_doc(&mut self, near: PaneId, path: std::path::PathBuf) {
         self.doc_opened(&path);
         if let Some((id, detached)) = self.find_doc(&path) {
@@ -1477,14 +1488,14 @@ impl App {
                             path = std::path::Path::new(cwd).join(path);
                         }
                     }
-                    if docview::is_doc(&path) && path.is_file() {
+                    if path.is_file() {
                         self.open_doc(parent, path);
                     } else {
-                        self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&format!("can't open {a}: not an existing .md or .html file"), 160), doc: false });
+                        self.notices.push_back(Notice { attention: false, at: Instant::now(), pane: parent, text: trunc(&format!("can't open {a}: no such file"), 160), doc: false });
                     }
                 }
             }
-            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" if self.dev => {
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" | "files" if self.dev => {
                 // Commands act in the window picked with `win` (the main window by default).
                 self.key_win = self.dev_win;
                 self.dev_cmd(parent, cmd, &args);
@@ -1650,6 +1661,17 @@ impl App {
                     let focus = self.ctx.memory(|m| m.has_focus(notes::edit_id()));
                     let path = self.notes.path().map(|p| p.display().to_string()).unwrap_or_default();
                     let _ = std::fs::write(file, format!("path={path}\nfocus={focus}\n---\n{}", self.notes.text()));
+                }
+            }
+            // files FILE: the folder view's visible rows (name x y w h, in points) and its root.
+            "files" => {
+                if let Some(file) = args.first() {
+                    let rows = self.files.dev_rows.as_deref().unwrap_or_default();
+                    let mut s = String::new();
+                    for (name, r) in rows {
+                        s.push_str(&format!("{name}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\n", r.left(), r.top(), r.width(), r.height()));
+                    }
+                    let _ = std::fs::write(file, s);
                 }
             }
             // doc <detach|dock|close>: act on the first document viewer (detached windows can't get synthetic clicks).
@@ -2014,12 +2036,12 @@ impl App {
                     ui.end_row();
                 }
                 for (k, d) in [
-                    ("⋯ / right-click the panel", "Show or hide its parts (counts, stats, agents, git, notes)"),
+                    ("⋯ / right-click the panel", "Show or hide its parts (counts, stats, agents, git, files, notes)"),
                     ("Ctrl+C / Ctrl+V", "Copy selection (else interrupt) / paste"),
                     ("Select / right-click", "Selecting copies; right-click pastes"),
                     ("Ctrl+click", "Open a link or file (hold Ctrl to see links)"),
                     ("Shift+drag / Shift+right-click", "Select / paste in apps that take the mouse (Claude Code)"),
-                    ("scut open FILE", "View a .md / .html file (or drop it on the window)"),
+                    ("scut open FILE", "View a file: .md / .html rendered, code and text highlighted (or drop it on the window)"),
                     ("📄 on a Claude pane", "Pick a .md / .html file Claude wrote in that chat"),
                     ("Click a pane's name tag", "Pane menu: move it to a new tab, a new window or another tab"),
                     ("Right-click a tab", "Rename it, or move it to its own window"),
@@ -2229,30 +2251,46 @@ impl App {
             self.sys_strip(ui);
             ui.add_space(4.0);
         }
-        // Git and notes need the project directory; with both hidden nothing asks for it.
-        let dir = if sec.git || sec.notes { self.project_dir() } else { String::new() };
+        // Git, notes and files need the project directory; with all of them hidden nothing asks for it.
+        let dir = if sec.git || sec.notes || sec.files { self.project_dir() } else { String::new() };
         if sec.git {
             self.git.update();
             self.git.set_dir(&dir);
         }
-        if sec.notes {
-            // Notes follow the repository root (else the directory), once git has answered for this directory.
-            // Without the git section its watcher is off: look for the root ourselves, only when the directory changes.
-            if sec.git {
-                if self.git.state.dir == dir {
-                    self.notes.set_project(self.git.state.root.as_deref().unwrap_or(&dir));
-                }
-            } else {
-                if self.notes_root.0 != dir {
-                    self.notes_root = (dir.clone(), gitview::repo_root(&dir).unwrap_or_else(|| dir.clone()));
-                }
-                self.notes.set_project(&self.notes_root.1);
+        if sec.notes || sec.files {
+            // Notes and files follow the repository root (else the directory), once git has answered for this
+            // directory. Without the git section its watcher is off: look for the root ourselves, only when the
+            // directory changes.
+            if !sec.git && self.notes_root.0 != dir {
+                self.notes_root = (dir.clone(), gitview::repo_root(&dir).unwrap_or_else(|| dir.clone()));
             }
+            let root = if sec.git { (self.git.state.dir == dir).then(|| self.git.state.root.as_deref().unwrap_or(&dir)) } else { Some(self.notes_root.1.as_str()) };
+            if let Some(root) = root {
+                if sec.notes {
+                    self.notes.set_project(root);
+                }
+                if sec.files {
+                    self.files.set_root(root);
+                }
+            }
+        }
+        if !sec.files {
+            self.files.release();
+        }
+        if sec.notes {
             // Along the bottom; never more than leaves the agents and the git graph a usable share of the panel.
             // Alone, the notes take the whole panel.
-            let fill = !sec.agents && !sec.git;
+            let fill = !sec.agents && !sec.git && !sec.files;
             let max_notes = if fill { ui.available_height() } else { (ui.available_height() - 240.0).min(ui.available_height() * 0.5) };
             self.notes.show(ui, max_notes, fill);
+        }
+        if sec.files {
+            // Above the notes; without the agent cards and the git graph it takes the rest of the panel.
+            let fill = !sec.agents && !sec.git;
+            let max_files = if fill { ui.available_height() } else { (ui.available_height() - 360.0).min(ui.available_height() * 0.5) };
+            let cd = self.cd_target().map(|_| ());
+            let action = self.files.show(ui, max_files, fill, cd);
+            self.files_action(action);
         }
         if !sec.agents && self.doc_picker.as_ref().is_some_and(|p| p.on_card) {
             self.doc_picker = None; // its chip went away with the cards
@@ -2263,7 +2301,7 @@ impl App {
         if sec.agents {
             let avail = ui.available_height();
             // The agent cards get `git_split` of the height, but each side keeps a usable minimum.
-            let top_h = if git_on { (avail * self.git_split).clamp(80.0_f32.min(avail), (avail - 120.0).max(80.0).min(avail)) } else { avail };
+            let top_h = if git_on { (avail * self.git_split).clamp(80.0_f32.min(avail), (avail - 200.0).max(80.0).min(avail)) } else { avail };
             self.agent_cards(ui, t, width, top_h, &mut jump, &mut chip_click, &mut card_chip);
             if git_on {
                 // Drag handle between the agent cards and the git graph (one hit-test per frame, nothing more).
@@ -2459,6 +2497,57 @@ impl App {
             .or_else(|| focused.and_then(|f| self.pane_cwd.get(&f).cloned()))
             .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()))
             .unwrap_or_default()
+    }
+
+    /// The focused pane, if "cd here" can go to it: a plain PowerShell / cmd prompt (true for cmd). Else why not.
+    fn cd_target(&self) -> Result<(PaneId, bool), &'static str> {
+        let id = self.tabs.get(self.active).map(|t| t.focused).ok_or("No pane is focused")?;
+        let p = self.panes.get(&id).ok_or("The focused pane isn't a shell")?;
+        if p.claude != ClaudeState::None {
+            return Err("The focused pane is running Claude");
+        }
+        match shell_name(&p.title(), "").to_ascii_lowercase().as_str() {
+            "pwsh" | "powershell" | "" => Ok((id, false)),
+            "cmd" => Ok((id, true)),
+            _ => Err("The focused pane is running a program"),
+        }
+    }
+
+    fn files_action(&mut self, action: FilesAction) {
+        let dev_log = |what: String| {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::proto::base_dir().join("dev-open.log")) {
+                let _ = writeln!(f, "{what}");
+            }
+        };
+        match action {
+            FilesAction::None => {}
+            FilesAction::Open(p) => {
+                let near = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
+                self.open_doc(near, p);
+            }
+            FilesAction::Cd(p) => {
+                if let Some((pane, cmd)) = self.cd_target().ok().and_then(|(id, cmd)| self.panes.get(&id).map(|p| (p, cmd))) {
+                    pane.write(files::cd_command(&p, cmd).as_bytes());
+                }
+            }
+            FilesAction::Explorer(p) if self.dev => dev_log(format!("explorer {}", p.display())),
+            FilesAction::Explorer(p) => {
+                use std::os::windows::process::CommandExt;
+                let mut c = std::process::Command::new("explorer");
+                if p.is_dir() {
+                    c.arg(&p);
+                } else {
+                    c.raw_arg(format!("/select,\"{}\"", p.display()));
+                }
+                let _ = c.spawn();
+            }
+            // Test runs never touch the user's clipboard.
+            FilesAction::CopyPath(s) if self.dev => {
+                let _ = std::fs::write(crate::proto::base_dir().join("dev-copied.txt"), s);
+            }
+            FilesAction::CopyPath(s) => self.ctx.copy_text(s),
+        }
     }
 
     /// Compact vertical card used for subagents laid out in a row.
@@ -2924,9 +3013,9 @@ impl eframe::App for App {
                 ctx.request_repaint_of(doc_viewport(*id));
             }
         }
-        // Markdown / HTML files dropped on the window open in a viewer.
+        // Files dropped on the window open in a viewer (markdown / HTML rendered, anything else as text).
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for path in dropped.into_iter().filter(|p| docview::is_doc(p)) {
+        for path in dropped.into_iter().filter(|p| p.is_file()) {
             let near = self.tabs.get(self.active).map(|t| t.focused).unwrap_or(0);
             self.open_doc(near, path);
         }

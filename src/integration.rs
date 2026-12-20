@@ -53,9 +53,10 @@ How to work well here:
     scut ctl split [h|v] [command...]          open another pane next to this one
     scut ctl notify "<message>"                raise a notification in the user's overview (use when you finish long work or need a decision)
     scut ctl title "<text>"                    rename this pane
-    scut open <file.md|file.html>              show a rendered markdown / HTML file in a pane beside you (the user can pop it out)
+    scut open <file>                           show a file in a pane beside you (the user can pop it out): markdown / HTML
+                                               rendered, code and text files (.rs .py .ts .json .log …) with line numbers and highlighting
   Prefer `scut ctl run` over backgrounding processes inside Bash when the user would want to watch the output.
-  To show the user a document, use `scut open`, not a pager such as `less` (there is none on Windows).
+  To show the user a document or a source file, use `scut open`, not a pager such as `less` (there is none on Windows).
 - Keep the chat output concise; the overview already shows what each agent is doing.
 "#;
 

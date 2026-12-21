@@ -3272,13 +3272,16 @@ impl App {
             // Ctrl+Alt + drag anywhere in a pane moves it (as does dragging its name tag).
             // With one pane the tab bar or another window can still take it.
             let movable = multi || n_tabs > 1;
-            let ca_press = movable && ui.input(|i| i.pointer.primary_pressed() && i.modifiers.ctrl && i.modifiers.alt);
+            // Ctrl+Alt is read from Windows itself: on keyboards with AltGr, winit reports Ctrl+Alt as AltGr and
+            // drops the Ctrl. Test windows (synthetic input) use egui's modifiers.
+            let ctrl_alt = if self.dev { ui.input(|i| i.modifiers.ctrl && i.modifiers.alt) } else { os_ctrl_alt_down() };
+            let ca_press = movable && ctrl_alt && ui.input(|i| i.pointer.primary_pressed());
             let press_at = ui.input(|i| i.pointer.press_origin());
             if ca_press && self.pane_drag.is_none() {
                 self.pane_drag = rects.iter().find(|(_, r)| press_at.is_some_and(|p| r.contains(p))).map(|(i, _)| *i);
             }
             // Holding Ctrl+Alt marks every pane as movable (like Tabby), so you see the keys were taken.
-            let ca_held = movable && ui.input(|i| i.modifiers.ctrl && i.modifiers.alt && (i.focused || self.dev));
+            let ca_held = movable && ctrl_alt && ui.input(|i| i.focused || self.dev);
             let all = if self.pane_drag.is_some() || ca_held { rects.clone() } else { Vec::new() };
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
@@ -3363,6 +3366,11 @@ impl App {
         self.pane_drop(ui, &all);
         if self.pane_drag.is_none() && !all.is_empty() {
             move_hints(ui, &all);
+            if ui.rect_contains_pointer(ui.max_rect()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            // Keys held without other input bring no new frame: look again shortly to notice the release.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         doc_actions
     }
@@ -3404,6 +3412,12 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         let Some(p) = self.drag_cursor(ui) else { return };
+        // Over another window than the one the pane comes from: frame that whole window, so it's clear which
+        // one will take it.
+        if !rects.iter().any(|(i, _)| *i == src) {
+            let accent = Color32::from_rgb(110, 130, 200);
+            painter.rect_stroke(ui.ctx().content_rect().shrink(1.0), 0.0, egui::Stroke::new(3.0, accent), egui::StrokeKind::Inside);
+        }
         let Some((t, r)) = rects.iter().find(|(i, r)| *i != src && r.contains(p)).map(|(i, r)| (*i, *r)) else { return };
         let x = (p.x - r.left()) / r.width();
         let y = (p.y - r.top()) / r.height();
@@ -3684,6 +3698,17 @@ fn os_cursor() -> Option<(i32, i32)> {
     let mut p = Point { x: 0, y: 0 };
     // SAFETY: writes one POINT we own.
     (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
+/// Whether Ctrl and Alt are both held (the physical keys, whatever the keyboard layout makes of them).
+fn os_ctrl_alt_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    // SAFETY: plain queries. VK_CONTROL, VK_MENU; the high bit means "down now".
+    let down = |vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+    down(0x11) && down(0x12)
 }
 
 /// Whether the primary mouse button is held, wherever the cursor is.

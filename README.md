@@ -102,6 +102,9 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   folder). Click a folder to expand it (read only then), a file to view it; `target`, `node_modules`, `.git` and hidden
   entries are dimmed. Right-click a folder for `cd here` (into the focused shell), `Open in Explorer` or `Copy path`.
   Expanded folders are re-read when they change (one stat each every 2 s while visible); collapsed or hidden, it does no IO.
+  `⬆` goes up one folder (anywhere on the disk); right-click a folder > `Show from here` makes it the top. The lock
+  button keeps the view where it is: **Lock for this tab** (its splits all show that folder, other tabs follow their
+  own) or **Lock everywhere** (every tab and split); **Follow the focused pane** unlocks.
 - **Documents from the chat:** when Claude (or a subagent) writes or edits a `.md` / `.html` file, a `📄 N` chip
   appears on that Claude pane and on its card in the agents panel, highlighted while some were never opened.
   Click it to pick one: `open` shows it beside the pane, `⧉` pops it out into its own window. Up to 20 files per

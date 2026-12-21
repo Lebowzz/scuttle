@@ -38,11 +38,13 @@ struct Tab {
     win: u64,
     /// That window's outer position and inner size [x, y, w, h], saved with the layout so it comes back in place.
     win_rect: Option<[f32; 4]>,
+    /// The folder view's folder while it is locked for this tab.
+    files_root: Option<String>,
 }
 
 impl Tab {
     fn new(name: String, root: Node, focused: PaneId) -> Self {
-        Tab { name, title: None, root, focused, zoom: None, win: 0, win_rect: None }
+        Tab { name, title: None, root, focused, zoom: None, win: 0, win_rect: None, files_root: None }
     }
 }
 
@@ -151,6 +153,10 @@ pub struct App {
     notes: Notes,
     /// Folder tree of the project, above the notes.
     files: Files,
+    /// The project the folder view follows (focused pane's repo root or folder), and a folder browsed to from it
+    /// (up a level / show from here): (that project, the folder).
+    files_project: String,
+    files_nav: Option<(String, String)>,
     sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
@@ -298,6 +304,8 @@ impl App {
                 }
                 f
             },
+            files_project: String::new(),
+            files_nav: None,
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
             renaming: None,
@@ -456,7 +464,7 @@ impl App {
             .filter_map(|t| {
                 let mut root = serde_json::from_value::<Node>(t["root"].clone()).ok()?;
                 root.map_ids(&map);
-                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map), "win": t["win"], "win_rect": t["win_rect"] }))
+                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "files_root": t["files_root"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map), "win": t["win"], "win_rect": t["win_rect"] }))
             })
             .collect();
         let detached: Vec<Value> = saved["docs"].as_array().into_iter().flatten().filter(|d| d["detached"].as_bool() == Some(true)).cloned().collect();
@@ -521,7 +529,8 @@ impl App {
             // Layouts from before tab windows have no "win": the tab is in the main window.
             let (win, win_rect) = saved_window(t);
             self.next_win = self.next_win.max(win + 1);
-            self.tabs.push(Tab { name, title, root, focused, zoom, win, win_rect });
+            let files_root = t["files_root"].as_str().map(String::from);
+            self.tabs.push(Tab { name, title, root, focused, zoom, win, win_rect, files_root });
         }
         self.active = (ws["active"].as_u64().unwrap_or(0) as usize).min(self.tabs.len().saturating_sub(1));
         self.fix_active();
@@ -564,6 +573,9 @@ impl App {
         serde_json::json!({
             "tabs": self.tabs.iter().map(|t| {
                 let mut v = serde_json::json!({ "name": t.name, "title": t.title, "root": t.root, "focused": t.focused, "zoom": t.zoom });
+                if let Some(f) = &t.files_root {
+                    v["files_root"] = f.as_str().into();
+                }
                 if t.win != 0 {
                     v["win"] = t.win.into();
                     v["win_rect"] = serde_json::json!(t.win_rect);
@@ -2329,8 +2341,23 @@ impl App {
                 if sec.notes {
                     self.notes.set_project(root);
                 }
-                if sec.files {
-                    self.files.set_root(root);
+                self.files_project = root.to_string();
+            }
+            if sec.files {
+                // A lock (everywhere, else this tab's) wins; else a folder browsed to (up / show from here) while
+                // the same project is focused; else the project.
+                let tab_lock = self.tabs.get(self.active).and_then(|t| t.files_root.clone());
+                let (shown, lock) = match (&self.files.global, tab_lock) {
+                    (Some(g), _) => (Some(g.clone()), files::LockScope::All),
+                    (None, Some(t)) => (Some(t), files::LockScope::Tab),
+                    (None, None) => {
+                        let nav = self.files_nav.as_ref().filter(|(from, _)| root == Some(from.as_str())).map(|(_, to)| to.clone());
+                        (nav.or_else(|| root.map(String::from)), files::LockScope::Off)
+                    }
+                };
+                self.files.lock_shown = lock;
+                if let Some(s) = shown {
+                    self.files.set_root(&s);
                 }
             }
         }
@@ -2607,6 +2634,35 @@ impl App {
                 let _ = std::fs::write(crate::proto::base_dir().join("dev-copied.txt"), s);
             }
             FilesAction::CopyPath(s) => self.ctx.copy_text(s),
+            // Browsing moves the lock along when there is one, else it lasts while this project is followed.
+            FilesAction::SetRoot(p) => {
+                let p = p.display().to_string();
+                if self.files.global.is_some() {
+                    self.files.global = Some(p);
+                    self.files.save_prefs();
+                } else if let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.files_root.is_some()) {
+                    t.files_root = Some(p);
+                } else {
+                    self.files_nav = Some((self.files_project.clone(), p));
+                }
+            }
+            FilesAction::Lock(scope) => {
+                let here = self.files.root().to_string();
+                if self.files.global.take().is_some() {
+                    self.files.save_prefs();
+                }
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.files_root = (scope == files::LockScope::Tab).then(|| here.clone());
+                }
+                match scope {
+                    files::LockScope::All => {
+                        self.files.global = Some(here);
+                        self.files.save_prefs();
+                    }
+                    files::LockScope::Tab => {}
+                    files::LockScope::Off => self.files_nav = None,
+                }
+            }
         }
     }
 
@@ -3272,13 +3328,16 @@ impl App {
             // Ctrl+Alt + drag anywhere in a pane moves it (as does dragging its name tag).
             // With one pane the tab bar or another window can still take it.
             let movable = multi || n_tabs > 1;
-            let ca_press = movable && ui.input(|i| i.pointer.primary_pressed() && i.modifiers.ctrl && i.modifiers.alt);
+            // Ctrl+Alt is read from Windows itself: on keyboards with AltGr, winit reports Ctrl+Alt as AltGr and
+            // drops the Ctrl. Test windows (synthetic input) use egui's modifiers.
+            let ctrl_alt = if self.dev { ui.input(|i| i.modifiers.ctrl && i.modifiers.alt) } else { os_ctrl_alt_down() };
+            let ca_press = movable && ctrl_alt && ui.input(|i| i.pointer.primary_pressed());
             let press_at = ui.input(|i| i.pointer.press_origin());
             if ca_press && self.pane_drag.is_none() {
                 self.pane_drag = rects.iter().find(|(_, r)| press_at.is_some_and(|p| r.contains(p))).map(|(i, _)| *i);
             }
             // Holding Ctrl+Alt marks every pane as movable (like Tabby), so you see the keys were taken.
-            let ca_held = movable && ui.input(|i| i.modifiers.ctrl && i.modifiers.alt && (i.focused || self.dev));
+            let ca_held = movable && ctrl_alt && ui.input(|i| i.focused || self.dev);
             let all = if self.pane_drag.is_some() || ca_held { rects.clone() } else { Vec::new() };
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
@@ -3363,6 +3422,11 @@ impl App {
         self.pane_drop(ui, &all);
         if self.pane_drag.is_none() && !all.is_empty() {
             move_hints(ui, &all);
+            if ui.rect_contains_pointer(ui.max_rect()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            // Keys held without other input bring no new frame: look again shortly to notice the release.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         doc_actions
     }
@@ -3404,6 +3468,12 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         let Some(p) = self.drag_cursor(ui) else { return };
+        // Over another window than the one the pane comes from: frame that whole window, so it's clear which
+        // one will take it.
+        if !rects.iter().any(|(i, _)| *i == src) {
+            let accent = Color32::from_rgb(110, 130, 200);
+            painter.rect_stroke(ui.ctx().content_rect().shrink(1.0), 0.0, egui::Stroke::new(3.0, accent), egui::StrokeKind::Inside);
+        }
         let Some((t, r)) = rects.iter().find(|(i, r)| *i != src && r.contains(p)).map(|(i, r)| (*i, *r)) else { return };
         let x = (p.x - r.left()) / r.width();
         let y = (p.y - r.top()) / r.height();
@@ -3684,6 +3754,17 @@ fn os_cursor() -> Option<(i32, i32)> {
     let mut p = Point { x: 0, y: 0 };
     // SAFETY: writes one POINT we own.
     (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
+/// Whether Ctrl and Alt are both held (the physical keys, whatever the keyboard layout makes of them).
+fn os_ctrl_alt_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    // SAFETY: plain queries. VK_CONTROL, VK_MENU; the high bit means "down now".
+    let down = |vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+    down(0x11) && down(0x12)
 }
 
 /// Whether the primary mouse button is held, wherever the cursor is.

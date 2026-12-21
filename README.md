@@ -80,7 +80,9 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   window**, or **Move to tab ▸** another tab (also a tab in its own window, so panes move both ways). The shell or
   Claude session keeps running untouched; its subagent feeds move with it.
 - **Rearrange panes:** drag a pane's name tag, or hold `Ctrl+Alt` and drag anywhere in a pane, onto a side of
-  another pane to put it there, or onto its middle to swap the two. The pane menu also has **Side by side ⇄
+  another pane to put it there, or onto its middle to swap the two; this works across windows too. Drop it on the
+  tab bar for a tab of its own, on a tab to join it, or on another window's title bar to join that window's tab.
+  Holding `Ctrl+Alt` marks every pane with "drag to move", so you see it was picked up. The pane menu also has **Side by side ⇄
   stacked**, **Swap with ▸** and **Close pane** (`Ctrl+W`; the rest of the tab stays).
 - **More windows:** right-click a tab > **Move to new window** (or `Ctrl+Shift+M` on a lone pane) gives it its own
   OS window: a full terminal (typing, mouse, scrolling, selection, shortcuts, Claude state). **⇱ Back to main

@@ -4,7 +4,7 @@ use egui::{Rect, Sense, Ui, pos2, vec2};
 
 pub type PaneId = u64;
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Dir {
     /// Panes side by side.
     Horizontal,
@@ -144,6 +144,82 @@ impl Node {
         (rest, moved)
     }
 
+    /// Exchange the places of two panes.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) {
+        self.map_ids(&|x| if x == a { b } else if x == b { a } else { x });
+    }
+
+    /// Turn the split around pane `id` between side by side and stacked (the innermost one holding it).
+    pub fn flip(&mut self, id: PaneId) -> bool {
+        match self {
+            Node::Leaf(_) => false,
+            Node::Stack(v) if v.contains(&id) => {
+                *self = Node::Row(std::mem::take(v));
+                true
+            }
+            Node::Row(v) if v.contains(&id) => {
+                *self = Node::Stack(std::mem::take(v));
+                true
+            }
+            Node::Stack(_) | Node::Row(_) => false,
+            Node::Split { dir, a, b, .. } => {
+                if a.flip(id) || b.flip(id) {
+                    return true;
+                }
+                if a.contains(id) || b.contains(id) {
+                    *dir = match dir {
+                        Dir::Horizontal => Dir::Vertical,
+                        Dir::Vertical => Dir::Horizontal,
+                    };
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Move pane `id` to the `side` of pane `target` (half of the target's room).
+    pub fn place(self, id: PaneId, target: PaneId, side: Side) -> Node {
+        if id == target || !self.contains(target) {
+            return self;
+        }
+        match self.remove(id) {
+            Some(rest) => rest.insert_beside(target, Node::Leaf(id), side),
+            None => Node::Leaf(id),
+        }
+    }
+
+    /// Put `new` on the `side` of leaf `target` (of the whole stack / row it sits in, if it is in one).
+    fn insert_beside(self, target: PaneId, new: Node, side: Side) -> Node {
+        fn go(n: Node, target: PaneId, new: &mut Option<Node>, side: Side) -> Node {
+            let hit = match &n {
+                Node::Leaf(x) => *x == target,
+                Node::Stack(v) | Node::Row(v) => v.contains(&target),
+                Node::Split { .. } => false,
+            };
+            if hit && new.is_some() {
+                let x = new.take().unwrap();
+                let dir = if matches!(side, Side::Left | Side::Right) { Dir::Horizontal } else { Dir::Vertical };
+                let (a, b) = if matches!(side, Side::Left | Side::Top) { (x, n) } else { (n, x) };
+                return Node::Split { dir, ratio: 0.5, a: Box::new(a), b: Box::new(b) };
+            }
+            match n {
+                Node::Split { dir, ratio, a, b } => {
+                    let a = go(*a, target, new, side);
+                    let b = go(*b, target, new, side);
+                    Node::Split { dir, ratio, a: Box::new(a), b: Box::new(b) }
+                }
+                other => other,
+            }
+        }
+        let mut new = Some(new);
+        let n = go(self, target, &mut new, side);
+        match new {
+            None => n,
+            Some(x) => Node::Split { dir: Dir::Horizontal, ratio: 0.5, a: Box::new(n), b: Box::new(x) },
+        }
+    }
+
     /// Remove a leaf; returns the remaining tree (None if it was the last one).
     pub fn remove(self, id: PaneId) -> Option<Node> {
         match self {
@@ -163,6 +239,15 @@ impl Node {
             },
         }
     }
+}
+
+/// Where a dragged pane lands next to another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
 }
 
 const GAP: f32 = 4.0;
@@ -248,6 +333,54 @@ mod tests {
         let mut v = Vec::new();
         n.leaves(&mut v);
         v
+    }
+
+    fn dir_of(n: &Node) -> Option<Dir> {
+        match n {
+            Node::Split { dir, .. } => Some(*dir),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn swap_exchanges_two_panes() {
+        let mut n = Node::Leaf(1);
+        n.split(1, 2, Dir::Horizontal, 0.5);
+        n.split(2, 3, Dir::Vertical, 0.5);
+        n.swap(1, 3);
+        assert_eq!(leaves(&n), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn flip_turns_the_innermost_split_around() {
+        let mut n = Node::Leaf(1);
+        n.split(1, 2, Dir::Vertical, 0.5);
+        assert!(n.flip(2));
+        assert_eq!(dir_of(&n), Some(Dir::Horizontal));
+        n.split(2, 3, Dir::Vertical, 0.5);
+        assert!(n.flip(3));
+        assert_eq!(dir_of(&n), Some(Dir::Horizontal)); // the outer split is untouched
+        let mut s = Node::Stack(vec![1, 2]);
+        assert!(s.flip(1));
+        assert!(matches!(s, Node::Row(_)));
+        assert!(!Node::Leaf(1).flip(1));
+    }
+
+    #[test]
+    fn place_moves_a_pane_to_a_side_of_another() {
+        // 1 | 2 stacked on 3; move 3 to the left of 1.
+        let mut n = Node::Leaf(1);
+        n.split(1, 2, Dir::Horizontal, 0.5);
+        n.split(2, 3, Dir::Vertical, 0.5);
+        let n = n.place(3, 1, Side::Left);
+        assert_eq!(leaves(&n), vec![3, 1, 2]);
+        // Top of 2: 1 is above 2, side by side with 3.
+        let n = n.place(1, 2, Side::Top);
+        assert_eq!(leaves(&n), vec![3, 1, 2]);
+        assert_eq!(dir_of(&n), Some(Dir::Horizontal));
+        // Onto itself or a missing pane: nothing changes.
+        assert_eq!(leaves(&n.place(2, 2, Side::Left)), vec![3, 1, 2]);
+        assert_eq!(leaves(&Node::Leaf(1).place(1, 9, Side::Right)), vec![1]);
     }
 
     #[test]

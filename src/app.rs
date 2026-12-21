@@ -48,6 +48,14 @@ impl Tab {
 
 /// Where the pane menu (or its shortcut) moves a pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Rearranging panes inside their tab (pane menu, or dragging a pane by its name tag / with Ctrl+Alt).
+enum PaneOp {
+    Close,
+    Swap(PaneId),
+    Flip,
+    Place(PaneId, layout::Side),
+}
+
 enum PaneMove {
     NewTab,
     NewWindow,
@@ -186,6 +194,9 @@ pub struct App {
     key_win: u64,
     /// A pane menu choice made this frame, applied after drawing.
     pane_move: Option<(PaneId, PaneMove)>,
+    pane_op: Option<(PaneId, PaneOp)>,
+    /// The pane being dragged to a new place in its tab.
+    pane_drag: Option<PaneId>,
     /// Tab windows to return to the main window (their "Back" button or close box), applied after drawing.
     win_back: Vec<u64>,
     /// Dev mode: the window `scut ctl` input goes to (0: main), its pending synthetic events, frames drawn per window.
@@ -308,6 +319,8 @@ impl App {
             win_spawn: HashMap::new(),
             key_win: 0,
             pane_move: None,
+            pane_op: None,
+            pane_drag: None,
             win_back: Vec::new(),
             dev_win: 0,
             dev_win_input: VecDeque::new(),
@@ -638,6 +651,21 @@ impl App {
         let mut v: Vec<PaneId> = self.feeds.iter().filter(|(f, x)| x.parent == id && self.tabs[ti].root.contains(**f)).map(|(f, _)| *f).collect();
         v.sort();
         v
+    }
+
+    /// Rearrange pane `id` inside its tab.
+    fn arrange(&mut self, id: PaneId, op: PaneOp) {
+        let Some(ti) = self.tab_of(id) else { return };
+        let root = &mut self.tabs[ti].root;
+        match op {
+            PaneOp::Close => return self.close_pane(id),
+            PaneOp::Swap(b) => root.swap(id, b),
+            PaneOp::Flip => {
+                root.flip(id);
+            }
+            PaneOp::Place(target, side) => *root = std::mem::replace(root, Node::Leaf(id)).place(id, target, side),
+        }
+        self.tabs[ti].focused = id;
     }
 
     /// Move pane `id` (with its subagent feeds) out of its tab, keeping its shell running: into a new tab, a new
@@ -2043,7 +2071,8 @@ impl App {
                     ("Shift+drag / Shift+right-click", "Select / paste in apps that take the mouse (Claude Code)"),
                     ("scut open FILE", "View a file: .md / .html rendered, code and text highlighted (or drop it on the window)"),
                     ("📄 on a Claude pane", "Pick a .md / .html file Claude wrote in that chat"),
-                    ("Click a pane's name tag", "Pane menu: move it to a new tab, a new window or another tab"),
+                    ("Click a pane's name tag", "Pane menu: close it, swap it, side by side ⇄ stacked, move it to a tab or window"),
+                    ("Drag a name tag / Ctrl+Alt+drag", "Move a pane: drop on a side of another pane, or its middle to swap"),
                     ("Right-click a tab", "Rename it, or move it to its own window"),
                     ("Ctrl + / −", "Zoom"),
                 ] {
@@ -3159,6 +3188,9 @@ impl App {
         if let Some((id, to)) = self.pane_move.take() {
             self.move_pane(id, to);
         }
+        if let Some((id, op)) = self.pane_op.take() {
+            self.arrange(id, op);
+        }
         for w in std::mem::take(&mut self.win_back) {
             self.win_to_main(w);
             self.ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -3178,7 +3210,7 @@ impl App {
     /// viewers' toolbar actions; links to open, panes to close and pane-menu choices are collected for later.
     fn tab_ui(&mut self, ui: &mut Ui, ti: usize, agent_states: &HashMap<PaneId, AgentState>, t: f64, open_links: &mut Vec<(PaneId, String)>) -> Vec<(PaneId, DocAction)> {
         let mut tags = Vec::new();
-        let doc_actions = {
+        let (doc_actions, all) = {
             let Some(tab) = self.tabs.get_mut(ti) else { return Vec::new() };
             let rect = ui.available_rect_before_wrap();
             let mut rects = Vec::new();
@@ -3192,6 +3224,13 @@ impl App {
             let (cw, ch) = view::cell_size(ui);
 
             let multi = rects.len() > 1;
+            // Ctrl+Alt + drag anywhere in a pane moves it (as does dragging its name tag).
+            let ca_press = multi && ui.input(|i| i.pointer.primary_pressed() && i.modifiers.ctrl && i.modifiers.alt);
+            let press_at = ui.input(|i| i.pointer.press_origin());
+            if ca_press && self.pane_drag.is_none() {
+                self.pane_drag = rects.iter().find(|(_, r)| press_at.is_some_and(|p| r.contains(p))).map(|(i, _)| *i);
+            }
+            let all = if self.pane_drag.is_some() { rects.clone() } else { Vec::new() };
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
             // While the notes editor has the keyboard, the terminal neither takes focus back nor reads keys.
@@ -3228,7 +3267,10 @@ impl App {
                 let (corner, tag) = view::paint(ui, pane, r, focused && !notes_focus, multi, waiting_panes.contains(&id));
                 // The name tag opens the pane menu (left or right click; a right click on the pane itself pastes).
                 if let Some(tag) = tag {
-                    let tr = ui.interact(tag, egui::Id::new(("panetag", id)), Sense::click());
+                    let tr = ui.interact(tag, egui::Id::new(("panetag", id)), Sense::click_and_drag());
+                    if tr.drag_started() {
+                        self.pane_drag = Some(id);
+                    }
                     if tr.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         ui.painter().rect_stroke(tag, 6.0, egui::Stroke::new(1.0, Color32::from_gray(190)), egui::StrokeKind::Inside);
@@ -3247,8 +3289,10 @@ impl App {
                         pk.chip = c.rect; // follow the pane when the layout changes
                     }
                 }
-                if let Some(link) = view::handle_mouse(ui, pane, r, &resp) {
-                    open_links.push((id, link));
+                if self.pane_drag.is_none() && !ca_press {
+                    if let Some(link) = view::handle_mouse(ui, pane, r, &resp) {
+                        open_links.push((id, link));
+                    }
                 }
                 if focused && !notes_focus {
                     ui.memory_mut(|m| m.request_focus(egui::Id::new(("pane", id))));
@@ -3262,19 +3306,79 @@ impl App {
                 self.feeds.remove(&id);
                 self.pending_close.push(id);
             }
-            doc_actions
+            (doc_actions, all)
         };
         for (id, tr) in tags {
             self.pane_menu(id, tr);
         }
+        self.pane_drop(ui, &all);
         doc_actions
+    }
+
+    /// While a pane is dragged: show where it would land, and put it there on release. Middle of a pane: swap;
+    /// near an edge: that side.
+    fn pane_drop(&mut self, ui: &mut Ui, rects: &[(PaneId, Rect)]) {
+        let Some(src) = self.pane_drag else { return };
+        if !rects.iter().any(|(i, _)| *i == src) {
+            // The drag belongs to another window's tab (that window finishes it), or the pane is gone.
+            if self.tab_of(src).is_none() {
+                self.pane_drag = None;
+            }
+            return;
+        }
+        let (pos, released, cancel) = ui.input(|i| (i.pointer.hover_pos(), !i.pointer.any_down(), i.key_pressed(egui::Key::Escape)));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let target = pos.and_then(|p| rects.iter().find(|(i, r)| *i != src && r.contains(p)).map(|(i, r)| (*i, *r, p)));
+        let drop = target.map(|(t, r, p)| {
+            let x = (p.x - r.left()) / r.width();
+            let y = (p.y - r.top()) / r.height();
+            let op = if (0.3..0.7).contains(&x) && (0.3..0.7).contains(&y) {
+                PaneOp::Swap(t)
+            } else {
+                let side = [(x, layout::Side::Left), (1.0 - x, layout::Side::Right), (y, layout::Side::Top), (1.0 - y, layout::Side::Bottom)]
+                    .into_iter()
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, s)| s)
+                    .unwrap();
+                PaneOp::Place(t, side)
+            };
+            let area = match op {
+                PaneOp::Place(_, layout::Side::Left) => Rect::from_min_max(r.min, pos2(r.center().x, r.max.y)),
+                PaneOp::Place(_, layout::Side::Right) => Rect::from_min_max(pos2(r.center().x, r.min.y), r.max),
+                PaneOp::Place(_, layout::Side::Top) => Rect::from_min_max(r.min, pos2(r.max.x, r.center().y)),
+                PaneOp::Place(_, layout::Side::Bottom) => Rect::from_min_max(pos2(r.min.x, r.center().y), r.max),
+                _ => r.shrink(r.size().min_elem() * 0.25),
+            };
+            (op, area)
+        });
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("pane-drop")));
+        if let Some(r) = rects.iter().find(|(i, _)| *i == src).map(|(_, r)| *r) {
+            painter.rect_stroke(r.shrink(1.0), 4.0, egui::Stroke::new(2.0, Color32::from_gray(140)), egui::StrokeKind::Inside);
+        }
+        if let Some((op, area)) = &drop {
+            let accent = Color32::from_rgb(110, 130, 200);
+            painter.rect_filled(*area, 6.0, accent.gamma_multiply(0.25));
+            painter.rect_stroke(*area, 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            let text = if matches!(op, PaneOp::Swap(_)) { "swap" } else { "move here" };
+            painter.text(area.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), Color32::WHITE);
+        }
+        ui.ctx().request_repaint();
+        if cancel {
+            self.pane_drag = None;
+        } else if released {
+            self.pane_drag = None;
+            if let Some((op, _)) = drop {
+                self.pane_op = Some((src, op));
+            }
+        }
     }
 
     /// The pane menu, under a pane's name tag: move the pane to a new tab, a new window, or another tab.
     fn pane_menu(&mut self, id: PaneId, tag: egui::Response) {
         let toggle = (tag.clicked() || tag.secondary_clicked()).then_some(egui::SetOpenCommand::Toggle);
-        let tag = tag.on_hover_text("Pane menu: move this pane to a new tab or window");
+        let tag = tag.on_hover_text("Pane menu: move, swap, turn or close this pane. Drag the tag to move it.");
         let mut choice = None;
+        let mut op = None;
         egui::Popup::menu(&tag).open_memory(toggle).show(|ui| {
             ui.set_min_width(220.0);
             let key = |a| self.keys.label(a).unwrap_or_default();
@@ -3295,9 +3399,36 @@ impl App {
                     }
                 });
             }
+            ui.separator();
+            if ui.add(egui::Button::new("Side by side ⇄ stacked")).on_hover_text("Turn the split this pane is in around").clicked() {
+                op = Some(PaneOp::Flip);
+            }
+            let mut others = Vec::new();
+            if let Some(t) = self.tab_of(id).and_then(|ti| self.tabs.get(ti)) {
+                t.root.leaves(&mut others);
+            }
+            others.retain(|o| *o != id && self.panes.contains_key(o));
+            if !others.is_empty() {
+                ui.menu_button("Swap with", |ui| {
+                    for (n, o) in others.iter().enumerate() {
+                        let label = self.panes.get(o).map(|p| p.label.clone()).unwrap_or_default();
+                        if ui.button(format!("{} · {label}", n + 1)).clicked() {
+                            op = Some(PaneOp::Swap(*o));
+                        }
+                    }
+                });
+            }
+            ui.label(RichText::new("Or drag the tag (or Ctrl+Alt+drag the pane)").weak().size(11.0));
+            ui.separator();
+            if ui.add(egui::Button::new("Close pane").shortcut_text(key(KeyAction::Close))).on_hover_text("Ends this pane's session; the rest of the tab stays").clicked() {
+                op = Some(PaneOp::Close);
+            }
         });
         if let Some(c) = choice {
             self.pane_move = Some((id, c));
+        }
+        if let Some(o) = op {
+            self.pane_op = Some((id, o));
         }
     }
 

@@ -79,6 +79,9 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   Click a pane's name tag (shown when a tab has several panes) for its menu: **Move to new tab**, **Move to new
   window**, or **Move to tab ▸** another tab (also a tab in its own window, so panes move both ways). The shell or
   Claude session keeps running untouched; its subagent feeds move with it.
+- **Rearrange panes:** drag a pane's name tag, or hold `Ctrl+Alt` and drag anywhere in a pane, onto a side of
+  another pane to put it there, or onto its middle to swap the two. The pane menu also has **Side by side ⇄
+  stacked**, **Swap with ▸** and **Close pane** (`Ctrl+W`; the rest of the tab stays).
 - **More windows:** right-click a tab > **Move to new window** (or `Ctrl+Shift+M` on a lone pane) gives it its own
   OS window: a full terminal (typing, mouse, scrolling, selection, shortcuts, Claude state). **⇱ Back to main
   window** in that window, `Ctrl+Shift+M` there, or just closing it puts the tab back in the main window: closing
@@ -142,7 +145,8 @@ Ctrl+Shift+T sends Ctrl+T, Ctrl+Shift+W sends Ctrl+W, Ctrl+Shift+1…9 send Ctrl
 | Alt+Arrows | Move between panes |
 | Ctrl+Shift+T / W / 1…9 | Send Ctrl+T / W / 1…9 to the program |
 | `⋯` / right-click the panel | Show or hide its parts |
-| Click a pane's name tag | Pane menu: move to a new tab / window / another tab |
+| Click a pane's name tag | Pane menu: close, swap, side by side ⇄ stacked, move to a new tab / window / another tab |
+| Drag a name tag / `Ctrl+Alt`+drag a pane | Move it beside another pane, or onto its middle to swap |
 | Right-click a tab | Rename, move to a new window |
 | Select with mouse / right-click | Copy (automatic) / paste |
 | Shift+drag / Shift+right-click | Select / paste in apps that use the mouse (Claude Code) |

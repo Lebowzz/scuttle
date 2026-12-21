@@ -56,6 +56,16 @@ enum PaneOp {
     Place(PaneId, layout::Side),
 }
 
+/// Where a dragged pane lands.
+#[derive(Clone, Copy)]
+enum DropTo {
+    /// Beside another pane (`None`: swap with it).
+    Pane(PaneId, Option<layout::Side>),
+    /// Into a tab, beside its focused pane.
+    Tab(usize),
+    NewTab,
+}
+
 enum PaneMove {
     NewTab,
     NewWindow,
@@ -195,8 +205,10 @@ pub struct App {
     /// A pane menu choice made this frame, applied after drawing.
     pane_move: Option<(PaneId, PaneMove)>,
     pane_op: Option<(PaneId, PaneOp)>,
-    /// The pane being dragged to a new place in its tab.
+    /// The pane being dragged to a new place (in its tab, another tab or another window), and where it would
+    /// land if let go now (found afresh every frame by whichever window the cursor is over).
     pane_drag: Option<PaneId>,
+    drop_to: Option<DropTo>,
     /// Tab windows to return to the main window (their "Back" button or close box), applied after drawing.
     win_back: Vec<u64>,
     /// Dev mode: the window `scut ctl` input goes to (0: main), its pending synthetic events, frames drawn per window.
@@ -321,6 +333,7 @@ impl App {
             pane_move: None,
             pane_op: None,
             pane_drag: None,
+            drop_to: None,
             win_back: Vec::new(),
             dev_win: 0,
             dev_win_input: VecDeque::new(),
@@ -1523,7 +1536,7 @@ impl App {
                     }
                 }
             }
-            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" | "files" if self.dev => {
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" | "files" | "drop" if self.dev => {
                 // Commands act in the window picked with `win` (the main window by default).
                 self.key_win = self.dev_win;
                 self.dev_cmd(parent, cmd, &args);
@@ -1723,6 +1736,21 @@ impl App {
             "split_h" => self.split_focused(Dir::Horizontal, false),
             "split_v" => self.split_focused(Dir::Vertical, false),
             // move_pane <tab|window|N>: the focused pane to a new tab, a new window, or into tab N (0-based).
+            // drop SRC TARGET <left|right|top|bottom|swap|tab|newtab>: what letting go of a dragged pane does (the
+            // cursor tracking across windows can't be driven off-screen).
+            "drop" => {
+                let (Some(src), Some(t)) = (args.first().and_then(|v| v.parse().ok()), args.get(1).and_then(|v| v.parse::<u64>().ok())) else { return };
+                let d = match args.get(2).map(String::as_str) {
+                    Some("left") => DropTo::Pane(t, Some(layout::Side::Left)),
+                    Some("right") => DropTo::Pane(t, Some(layout::Side::Right)),
+                    Some("top") => DropTo::Pane(t, Some(layout::Side::Top)),
+                    Some("bottom") => DropTo::Pane(t, Some(layout::Side::Bottom)),
+                    Some("swap") => DropTo::Pane(t, None),
+                    Some("tab") => DropTo::Tab(t as usize),
+                    _ => DropTo::NewTab,
+                };
+                self.drop_pane(src, d);
+            }
             "move_pane" => {
                 let to = match args.first().map(String::as_str) {
                     Some("tab") => PaneMove::NewTab,
@@ -1832,6 +1860,7 @@ impl App {
             let mut rename: Option<(usize, Option<String>)> = None; // (tab, new title or None to reset)
             let mut start_rename = None;
             let mut to_window = None;
+            let mut tab_rects = Vec::new();
             let mut leaves = Vec::new();
             let mut segs = Vec::new();
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -1861,6 +1890,7 @@ impl App {
                 }
                 let min_w = if strip { segs.len() as f32 * (SEG_MIN + SEG_GAP) + 4.0 } else { 0.0 };
                 let mut r = ui.add(egui::Button::selectable(i == self.active, label).min_size(vec2(min_w, 0.0)));
+                tab_rects.push((i, r.rect));
                 if strip {
                     // Drawn in the gap under the label, so the tab bar keeps its height.
                     let bar = Rect::from_min_size(pos2(r.rect.left() + 2.0, r.rect.bottom() + 2.0), vec2(r.rect.width() - 4.0, 3.0));
@@ -1922,6 +1952,7 @@ impl App {
             if ui.small_button("+").on_hover_ui(|ui| key_hint(ui, &self.keys, "New tab", KeyAction::NewTab)).clicked() {
                 self.new_tab(false);
             }
+            self.tab_bar_drop(ui, &tab_rects);
             self.windows_button(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("?").on_hover_text("Keyboard shortcuts").clicked() {
@@ -3118,6 +3149,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.fix_active();
+        self.drop_to = None;
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         // The git watcher only runs git while its section is on screen.
         self.git.visible.store(self.show_overview && self.sections.git, std::sync::atomic::Ordering::Relaxed);
@@ -3191,6 +3223,18 @@ impl App {
         if let Some((id, op)) = self.pane_op.take() {
             self.arrange(id, op);
         }
+        if let Some(src) = self.pane_drag {
+            if self.tab_of(src).is_none() {
+                self.pane_drag = None;
+            } else if self.drag_released() {
+                self.pane_drag = None;
+                if let Some(d) = self.drop_to.take() {
+                    self.drop_pane(src, d);
+                }
+            } else {
+                self.ctx.request_repaint(); // keep every window following the cursor
+            }
+        }
         for w in std::mem::take(&mut self.win_back) {
             self.win_to_main(w);
             self.ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -3211,6 +3255,7 @@ impl App {
     fn tab_ui(&mut self, ui: &mut Ui, ti: usize, agent_states: &HashMap<PaneId, AgentState>, t: f64, open_links: &mut Vec<(PaneId, String)>) -> Vec<(PaneId, DocAction)> {
         let mut tags = Vec::new();
         let (doc_actions, all) = {
+            let n_tabs = self.tabs.len();
             let Some(tab) = self.tabs.get_mut(ti) else { return Vec::new() };
             let rect = ui.available_rect_before_wrap();
             let mut rects = Vec::new();
@@ -3225,12 +3270,16 @@ impl App {
 
             let multi = rects.len() > 1;
             // Ctrl+Alt + drag anywhere in a pane moves it (as does dragging its name tag).
-            let ca_press = multi && ui.input(|i| i.pointer.primary_pressed() && i.modifiers.ctrl && i.modifiers.alt);
+            // With one pane the tab bar or another window can still take it.
+            let movable = multi || n_tabs > 1;
+            let ca_press = movable && ui.input(|i| i.pointer.primary_pressed() && i.modifiers.ctrl && i.modifiers.alt);
             let press_at = ui.input(|i| i.pointer.press_origin());
             if ca_press && self.pane_drag.is_none() {
                 self.pane_drag = rects.iter().find(|(_, r)| press_at.is_some_and(|p| r.contains(p))).map(|(i, _)| *i);
             }
-            let all = if self.pane_drag.is_some() { rects.clone() } else { Vec::new() };
+            // Holding Ctrl+Alt marks every pane as movable (like Tabby), so you see the keys were taken.
+            let ca_held = movable && ui.input(|i| i.modifiers.ctrl && i.modifiers.alt && (i.focused || self.dev));
+            let all = if self.pane_drag.is_some() || ca_held { rects.clone() } else { Vec::new() };
             let waiting_panes: Vec<PaneId> = rects.iter().map(|(i, _)| *i).filter(|i| self.sessions.contains_key(i) || self.panes.contains_key(i)).filter(|i| agent_states.get(i) == Some(&AgentState::Waiting)).collect();
             let mut new_focus = None;
             // While the notes editor has the keyboard, the terminal neither takes focus back nor reads keys.
@@ -3312,63 +3361,121 @@ impl App {
             self.pane_menu(id, tr);
         }
         self.pane_drop(ui, &all);
+        if self.pane_drag.is_none() && !all.is_empty() {
+            move_hints(ui, &all);
+        }
         doc_actions
     }
 
-    /// While a pane is dragged: show where it would land, and put it there on release. Middle of a pane: swap;
-    /// near an edge: that side.
+    /// While a pane is dragged, the main tab bar takes it too: on a tab it joins that tab, anywhere else on the
+    /// bar it gets a new tab of its own.
+    fn tab_bar_drop(&mut self, ui: &mut Ui, tab_rects: &[(usize, Rect)]) {
+        let Some(src) = self.pane_drag else { return };
+        let home = self.tab_of(src);
+        let accent = Color32::from_rgb(110, 130, 200);
+        let pill = ui.add(egui::Label::new(RichText::new("+ new tab").color(Color32::from_rgb(160, 175, 230))).selectable(false)).rect.expand2(vec2(6.0, 2.0));
+        ui.painter().rect_stroke(pill, 6.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        let Some(p) = self.drag_cursor(ui).filter(|p| ui.max_rect().contains(*p)) else { return };
+        let to = match tab_rects.iter().find(|(_, r)| r.contains(p)) {
+            Some((i, _)) if Some(*i) == home => None,
+            Some((i, r)) => Some((DropTo::Tab(*i), *r)),
+            // Already alone in a main-window tab: a new tab would change nothing.
+            None if home.is_some_and(|ti| self.tabs[ti].win == 0 && self.tabs[ti].root.contains(src) && matches!(self.tabs[ti].root, Node::Leaf(_))) => None,
+            None => Some((DropTo::NewTab, pill)),
+        };
+        if let Some((d, r)) = to {
+            ui.painter().rect_filled(r, 6.0, accent.gamma_multiply(0.35));
+            ui.painter().rect_stroke(r, 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            self.drop_to = Some(d);
+        }
+    }
+
+    /// While a pane is dragged: outline it, and show where it would land among this window's panes (middle of a
+    /// pane: swap; near an edge: that side). The drop itself happens in `after_frame`, once the button is up.
     fn pane_drop(&mut self, ui: &mut Ui, rects: &[(PaneId, Rect)]) {
         let Some(src) = self.pane_drag else { return };
-        if !rects.iter().any(|(i, _)| *i == src) {
-            // The drag belongs to another window's tab (that window finishes it), or the pane is gone.
-            if self.tab_of(src).is_none() {
-                self.pane_drag = None;
-            }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pane_drag = None;
             return;
         }
-        let (pos, released, cancel) = ui.input(|i| (i.pointer.hover_pos(), !i.pointer.any_down(), i.key_pressed(egui::Key::Escape)));
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        let target = pos.and_then(|p| rects.iter().find(|(i, r)| *i != src && r.contains(p)).map(|(i, r)| (*i, *r, p)));
-        let drop = target.map(|(t, r, p)| {
-            let x = (p.x - r.left()) / r.width();
-            let y = (p.y - r.top()) / r.height();
-            let op = if (0.3..0.7).contains(&x) && (0.3..0.7).contains(&y) {
-                PaneOp::Swap(t)
-            } else {
-                let side = [(x, layout::Side::Left), (1.0 - x, layout::Side::Right), (y, layout::Side::Top), (1.0 - y, layout::Side::Bottom)]
-                    .into_iter()
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, s)| s)
-                    .unwrap();
-                PaneOp::Place(t, side)
-            };
-            let area = match op {
-                PaneOp::Place(_, layout::Side::Left) => Rect::from_min_max(r.min, pos2(r.center().x, r.max.y)),
-                PaneOp::Place(_, layout::Side::Right) => Rect::from_min_max(pos2(r.center().x, r.min.y), r.max),
-                PaneOp::Place(_, layout::Side::Top) => Rect::from_min_max(r.min, pos2(r.max.x, r.center().y)),
-                PaneOp::Place(_, layout::Side::Bottom) => Rect::from_min_max(pos2(r.min.x, r.center().y), r.max),
-                _ => r.shrink(r.size().min_elem() * 0.25),
-            };
-            (op, area)
-        });
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("pane-drop")));
         if let Some(r) = rects.iter().find(|(i, _)| *i == src).map(|(_, r)| *r) {
             painter.rect_stroke(r.shrink(1.0), 4.0, egui::Stroke::new(2.0, Color32::from_gray(140)), egui::StrokeKind::Inside);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        if let Some((op, area)) = &drop {
-            let accent = Color32::from_rgb(110, 130, 200);
-            painter.rect_filled(*area, 6.0, accent.gamma_multiply(0.25));
-            painter.rect_stroke(*area, 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
-            let text = if matches!(op, PaneOp::Swap(_)) { "swap" } else { "move here" };
-            painter.text(area.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), Color32::WHITE);
+        let Some(p) = self.drag_cursor(ui) else { return };
+        let Some((t, r)) = rects.iter().find(|(i, r)| *i != src && r.contains(p)).map(|(i, r)| (*i, *r)) else { return };
+        let x = (p.x - r.left()) / r.width();
+        let y = (p.y - r.top()) / r.height();
+        let side = if (0.3..0.7).contains(&x) && (0.3..0.7).contains(&y) {
+            None
+        } else {
+            [(x, layout::Side::Left), (1.0 - x, layout::Side::Right), (y, layout::Side::Top), (1.0 - y, layout::Side::Bottom)]
+                .into_iter()
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, s)| s)
+        };
+        let area = match side {
+            Some(layout::Side::Left) => Rect::from_min_max(r.min, pos2(r.center().x, r.max.y)),
+            Some(layout::Side::Right) => Rect::from_min_max(pos2(r.center().x, r.min.y), r.max),
+            Some(layout::Side::Top) => Rect::from_min_max(r.min, pos2(r.max.x, r.center().y)),
+            Some(layout::Side::Bottom) => Rect::from_min_max(pos2(r.min.x, r.center().y), r.max),
+            None => r.shrink(r.size().min_elem() * 0.25),
+        };
+        let accent = Color32::from_rgb(110, 130, 200);
+        painter.rect_filled(area, 6.0, accent.gamma_multiply(0.25));
+        painter.rect_stroke(area, 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+        painter.text(area.center(), egui::Align2::CENTER_CENTER, if side.is_none() { "swap" } else { "move here" }, egui::FontId::proportional(14.0), Color32::WHITE);
+        self.drop_to = Some(DropTo::Pane(t, side));
+    }
+
+    /// Where the cursor is in this window's coordinates while a pane is dragged. The drag may have started in
+    /// another window (which holds the mouse), so this asks Windows for the cursor rather than egui. Test windows
+    /// use egui's (synthetic) pointer and so stay within one window.
+    fn drag_cursor(&self, ui: &Ui) -> Option<egui::Pos2> {
+        if self.dev {
+            return ui.input(|i| i.pointer.hover_pos());
         }
-        ui.ctx().request_repaint();
-        if cancel {
-            self.pane_drag = None;
-        } else if released {
-            self.pane_drag = None;
-            if let Some((op, _)) = drop {
-                self.pane_op = Some((src, op));
+        let (px, py) = os_cursor()?;
+        let ppp = ui.ctx().pixels_per_point();
+        let inner = ui.input(|i| i.viewport().inner_rect)?;
+        let p = pos2(px as f32 / ppp - inner.min.x, py as f32 / ppp - inner.min.y);
+        (p.x >= 0.0 && p.y >= 0.0 && p.x < inner.width() && p.y < inner.height()).then_some(p)
+    }
+
+    /// The left button went up (anywhere: the drag can end over another window).
+    fn drag_released(&self) -> bool {
+        if self.dev {
+            return self.ctx.input(|i| !i.pointer.any_down());
+        }
+        !os_left_button_down()
+    }
+
+    /// Let a dragged pane go where `drop_to` said.
+    fn drop_pane(&mut self, src: PaneId, d: DropTo) {
+        match d {
+            DropTo::NewTab => self.move_pane(src, PaneMove::NewTab),
+            DropTo::Tab(i) => self.move_pane(src, PaneMove::ToTab(i)),
+            DropTo::Pane(t, side) => {
+                let (Some(a), Some(b)) = (self.tab_of(src), self.tab_of(t)) else { return };
+                match side {
+                    _ if a == b => self.arrange(src, side.map_or(PaneOp::Swap(t), |s| PaneOp::Place(t, s))),
+                    // Across tabs (or windows): each takes the other's place.
+                    None => {
+                        for ti in [a, b] {
+                            let tab = &mut self.tabs[ti];
+                            tab.root.swap(src, t);
+                            tab.focused = if tab.focused == src { t } else if tab.focused == t { src } else { tab.focused };
+                            tab.zoom = None;
+                        }
+                    }
+                    Some(s) => {
+                        self.move_pane(src, PaneMove::ToTab(b));
+                        if self.tab_of(src) == self.tab_of(t) {
+                            self.arrange(src, PaneOp::Place(t, s));
+                        }
+                    }
+                }
             }
         }
     }
@@ -3525,7 +3632,7 @@ impl App {
         let Some(ti) = self.win_tab(w) else { return Vec::new() };
         let label = self.tab_label(&self.tabs[ti]);
         let mut back = false;
-        egui::Panel::top(("wintop", w)).show(ui, |ui| {
+        let top = egui::Panel::top(("wintop", w)).show(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).strong());
@@ -3540,6 +3647,16 @@ impl App {
         if back {
             self.win_back.push(w);
         }
+        // A pane dragged from elsewhere onto this window's title bar joins its tab.
+        if self.pane_drag.is_some_and(|s| self.tab_of(s) != Some(ti)) {
+            let bar = top.response.rect;
+            if self.drag_cursor(ui).is_some_and(|p| bar.contains(p)) {
+                let accent = Color32::from_rgb(110, 130, 200);
+                ui.painter().rect_filled(bar.shrink(2.0), 6.0, accent.gamma_multiply(0.35));
+                ui.painter().rect_stroke(bar.shrink(2.0), 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+                self.drop_to = Some(DropTo::Tab(ti));
+            }
+        }
         let out = egui::CentralPanel::default().frame(egui::Frame::new().fill(view::BG)).show(ui, |ui| self.tab_ui(ui, ti, agent_states, t, open_links)).inner;
         // A docs chip clicked in this window: its picker opens here.
         if let Some((pane, chip, on_card)) = self.chip_click.take() {
@@ -3550,6 +3667,52 @@ impl App {
         }
         ctrl_wheel_zoom(&ctx);
         out
+    }
+}
+
+/// The mouse cursor on screen, in physical pixels.
+fn os_cursor() -> Option<(i32, i32)> {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(p: *mut Point) -> i32;
+    }
+    let mut p = Point { x: 0, y: 0 };
+    // SAFETY: writes one POINT we own.
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
+/// Whether the primary mouse button is held, wherever the cursor is.
+fn os_left_button_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SAFETY: plain queries. GetAsyncKeyState reads physical buttons: with them swapped (SM_SWAPBUTTON) the
+    // primary one is VK_RBUTTON. The high bit means "down now".
+    let vk = if unsafe { GetSystemMetrics(23) } != 0 { 0x02 } else { 0x01 };
+    (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
+}
+
+/// Ctrl+Alt held: every pane gets an outline and a "drag to move" label (drawn only while the keys are down).
+fn move_hints(ui: &Ui, rects: &[(PaneId, Rect)]) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("pane-move-hint")));
+    let accent = Color32::from_rgb(110, 130, 200);
+    for (_, r) in rects {
+        let r = r.shrink(2.0);
+        painter.rect_filled(r, 6.0, accent.gamma_multiply(0.10));
+        painter.rect_stroke(r, 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+        let font = egui::FontId::proportional(14.0);
+        let galley = painter.layout_no_wrap("✥  drag to move".to_string(), font, Color32::WHITE);
+        let pill = Rect::from_center_size(r.center(), galley.size() + vec2(24.0, 12.0));
+        painter.rect_filled(pill, 12.0, Color32::from_rgba_unmultiplied(30, 34, 48, 230));
+        painter.rect_stroke(pill, 12.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
     }
 }
 

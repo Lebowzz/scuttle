@@ -55,6 +55,17 @@ pub enum FilesAction {
     Cd(PathBuf),
     Explorer(PathBuf),
     CopyPath(String),
+    /// Show the tree from this folder (up a level, or "show from here").
+    SetRoot(PathBuf),
+    /// Keep the tree where it is: for the active tab, everywhere, or not at all.
+    Lock(LockScope),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LockScope {
+    Off,
+    Tab,
+    All,
 }
 
 pub struct Files {
@@ -71,6 +82,10 @@ pub struct Files {
     height: f32,
     /// The file last opened from here, highlighted.
     selected: Option<PathBuf>,
+    /// The folder kept for every tab and split ("lock everywhere"), saved with the section's settings.
+    pub global: Option<String>,
+    /// How the shown tree is locked, for the header (the app decides it every frame).
+    pub lock_shown: LockScope,
     /// Test automation: the visible rows' names and screen rects, last frame.
     pub dev_rows: Option<Vec<(String, egui::Rect)>>,
 }
@@ -173,13 +188,20 @@ impl Files {
             open: prefs["open"].as_bool().unwrap_or(true),
             height: prefs["height"].as_f64().map_or(200.0, |h| h as f32).clamp(MIN_OPEN_H, 900.0),
             selected: None,
+            global: prefs["lock"].as_str().map(String::from),
+            lock_shown: LockScope::Off,
             dev_rows: None,
         }
     }
 
-    fn save_prefs(&self) {
+    pub fn save_prefs(&self) {
         let _ = std::fs::create_dir_all(crate::proto::base_dir());
-        let _ = std::fs::write(prefs_path(), serde_json::json!({ "open": self.open, "height": self.height }).to_string());
+        let _ = std::fs::write(prefs_path(), serde_json::json!({ "open": self.open, "height": self.height, "lock": self.global }).to_string());
+    }
+
+    /// The folder the tree shows now.
+    pub fn root(&self) -> &str {
+        &self.given
     }
 
     /// Show the tree of `root` (a directory). Cheap when unchanged; nothing is read until the tree is drawn.
@@ -331,10 +353,42 @@ impl Files {
                         self.check();
                     }
                 }
+                if !self.root.as_os_str().is_empty() {
+                    let (icon, tip) = match self.lock_shown {
+                        LockScope::Off => ("🔓", "Lock this folder view: keep it when you switch splits or tabs"),
+                        LockScope::Tab => ("🔒", "Locked for this tab (its splits all show this folder). Click to change"),
+                        LockScope::All => ("🔒", "Locked everywhere: every tab and split shows this folder. Click to change"),
+                    };
+                    let mut b = RichText::new(icon).size(12.0);
+                    if self.lock_shown != LockScope::Off {
+                        b = b.color(Color32::from_rgb(140, 160, 230));
+                    }
+                    ui.menu_button(b, |ui| {
+                        if ui.radio(self.lock_shown == LockScope::Tab, "Lock for this tab").on_hover_text("This tab's splits all show this folder; other tabs follow their own").clicked() {
+                            *action = FilesAction::Lock(LockScope::Tab);
+                            ui.close();
+                        }
+                        if ui.radio(self.lock_shown == LockScope::All, "Lock everywhere").on_hover_text("Every tab and split shows this folder").clicked() {
+                            *action = FilesAction::Lock(LockScope::All);
+                            ui.close();
+                        }
+                        if ui.radio(self.lock_shown == LockScope::Off, "Follow the focused pane").on_hover_text("Show the project of whatever pane has focus").clicked() {
+                            *action = FilesAction::Lock(LockScope::Off);
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text(tip);
+                }
                 let n = ui.add(egui::Label::new(RichText::new(&self.name).weak().size(11.5)).truncate().sense(Sense::click()));
                 let root = self.root.clone();
                 let n = n.on_hover_text(root.display().to_string());
                 folder_menu(&n, &root, action, cd);
+                if let Some(up) = self.root.parent().filter(|_| !self.root.as_os_str().is_empty()) {
+                    if ui.small_button("⬆").on_hover_text(format!("Up one folder: {}", up.display())).clicked() {
+                        *action = FilesAction::SetRoot(up.to_path_buf());
+                    }
+                }
             });
         });
     }
@@ -449,6 +503,9 @@ fn folder_menu(resp: &egui::Response, path: &Path, action: &mut FilesAction, cd:
         }
         if ui.button("Copy path").clicked() {
             *action = FilesAction::CopyPath(path.display().to_string());
+        }
+        if ui.button("Show from here").on_hover_text("Make this folder the top of the tree").clicked() {
+            *action = FilesAction::SetRoot(path.to_path_buf());
         }
     });
 }

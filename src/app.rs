@@ -38,11 +38,13 @@ struct Tab {
     win: u64,
     /// That window's outer position and inner size [x, y, w, h], saved with the layout so it comes back in place.
     win_rect: Option<[f32; 4]>,
+    /// The folder view's folder while it is locked for this tab.
+    files_root: Option<String>,
 }
 
 impl Tab {
     fn new(name: String, root: Node, focused: PaneId) -> Self {
-        Tab { name, title: None, root, focused, zoom: None, win: 0, win_rect: None }
+        Tab { name, title: None, root, focused, zoom: None, win: 0, win_rect: None, files_root: None }
     }
 }
 
@@ -151,6 +153,10 @@ pub struct App {
     notes: Notes,
     /// Folder tree of the project, above the notes.
     files: Files,
+    /// The project the folder view follows (focused pane's repo root or folder), and a folder browsed to from it
+    /// (up a level / show from here): (that project, the folder).
+    files_project: String,
+    files_nav: Option<(String, String)>,
     sys: sysstats::Sampler,
     /// Last reported working directory of each shell (written by the shell prompt hook).
     pane_cwd: HashMap<PaneId, String>,
@@ -298,6 +304,8 @@ impl App {
                 }
                 f
             },
+            files_project: String::new(),
+            files_nav: None,
             sys: sysstats::Sampler::new(),
             pane_cwd: HashMap::new(),
             renaming: None,
@@ -456,7 +464,7 @@ impl App {
             .filter_map(|t| {
                 let mut root = serde_json::from_value::<Node>(t["root"].clone()).ok()?;
                 root.map_ids(&map);
-                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map), "win": t["win"], "win_rect": t["win_rect"] }))
+                Some(serde_json::json!({ "name": t["name"], "title": t["title"], "files_root": t["files_root"], "root": root, "focused": t["focused"].as_u64().map(map), "zoom": t["zoom"].as_u64().map(map), "win": t["win"], "win_rect": t["win_rect"] }))
             })
             .collect();
         let detached: Vec<Value> = saved["docs"].as_array().into_iter().flatten().filter(|d| d["detached"].as_bool() == Some(true)).cloned().collect();
@@ -521,7 +529,8 @@ impl App {
             // Layouts from before tab windows have no "win": the tab is in the main window.
             let (win, win_rect) = saved_window(t);
             self.next_win = self.next_win.max(win + 1);
-            self.tabs.push(Tab { name, title, root, focused, zoom, win, win_rect });
+            let files_root = t["files_root"].as_str().map(String::from);
+            self.tabs.push(Tab { name, title, root, focused, zoom, win, win_rect, files_root });
         }
         self.active = (ws["active"].as_u64().unwrap_or(0) as usize).min(self.tabs.len().saturating_sub(1));
         self.fix_active();
@@ -564,6 +573,9 @@ impl App {
         serde_json::json!({
             "tabs": self.tabs.iter().map(|t| {
                 let mut v = serde_json::json!({ "name": t.name, "title": t.title, "root": t.root, "focused": t.focused, "zoom": t.zoom });
+                if let Some(f) = &t.files_root {
+                    v["files_root"] = f.as_str().into();
+                }
                 if t.win != 0 {
                     v["win"] = t.win.into();
                     v["win_rect"] = serde_json::json!(t.win_rect);
@@ -2329,8 +2341,23 @@ impl App {
                 if sec.notes {
                     self.notes.set_project(root);
                 }
-                if sec.files {
-                    self.files.set_root(root);
+                self.files_project = root.to_string();
+            }
+            if sec.files {
+                // A lock (everywhere, else this tab's) wins; else a folder browsed to (up / show from here) while
+                // the same project is focused; else the project.
+                let tab_lock = self.tabs.get(self.active).and_then(|t| t.files_root.clone());
+                let (shown, lock) = match (&self.files.global, tab_lock) {
+                    (Some(g), _) => (Some(g.clone()), files::LockScope::All),
+                    (None, Some(t)) => (Some(t), files::LockScope::Tab),
+                    (None, None) => {
+                        let nav = self.files_nav.as_ref().filter(|(from, _)| root == Some(from.as_str())).map(|(_, to)| to.clone());
+                        (nav.or_else(|| root.map(String::from)), files::LockScope::Off)
+                    }
+                };
+                self.files.lock_shown = lock;
+                if let Some(s) = shown {
+                    self.files.set_root(&s);
                 }
             }
         }
@@ -2607,6 +2634,35 @@ impl App {
                 let _ = std::fs::write(crate::proto::base_dir().join("dev-copied.txt"), s);
             }
             FilesAction::CopyPath(s) => self.ctx.copy_text(s),
+            // Browsing moves the lock along when there is one, else it lasts while this project is followed.
+            FilesAction::SetRoot(p) => {
+                let p = p.display().to_string();
+                if self.files.global.is_some() {
+                    self.files.global = Some(p);
+                    self.files.save_prefs();
+                } else if let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.files_root.is_some()) {
+                    t.files_root = Some(p);
+                } else {
+                    self.files_nav = Some((self.files_project.clone(), p));
+                }
+            }
+            FilesAction::Lock(scope) => {
+                let here = self.files.root().to_string();
+                if self.files.global.take().is_some() {
+                    self.files.save_prefs();
+                }
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.files_root = (scope == files::LockScope::Tab).then(|| here.clone());
+                }
+                match scope {
+                    files::LockScope::All => {
+                        self.files.global = Some(here);
+                        self.files.save_prefs();
+                    }
+                    files::LockScope::Tab => {}
+                    files::LockScope::Off => self.files_nav = None,
+                }
+            }
         }
     }
 

@@ -89,6 +89,8 @@ shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
   window** in that window, `Ctrl+Shift+M` there, or just closing it puts the tab back in the main window: closing
   never ends its sessions. The `⧉ N` button next to `+` lists these windows. They are saved with the layout, so
   they reopen in place after closing Scuttle or a reboot.
+- **Shells that get killed come back:** when something outside Scuttle ends your shells (a Microsoft Store update of
+  PowerShell closes every `pwsh`), they reopen in place and Claude conversations resume. `exit` still closes a pane.
 - **Document viewer:** `scut open notes.md` (or drop a file on the window) shows rendered markdown in a pane
   beside your shell; `.html` files get a readable text preview plus a one-click "open in browser". The ⧉ button
   pops a document out into its own window (⇲ Dock puts it back). Documents reload when the file changes, and

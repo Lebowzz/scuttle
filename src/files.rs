@@ -80,6 +80,8 @@ pub struct Files {
     last_check: Instant,
     pub open: bool,
     height: f32,
+    /// Where on the resize handle the current drag began.
+    grab: f32,
     /// The file last opened from here, highlighted.
     selected: Option<PathBuf>,
     /// The folder kept for every tab and split ("lock everywhere"), saved with the section's settings.
@@ -174,6 +176,25 @@ fn read_listing(path: &Path) -> Listing {
     l
 }
 
+/// Height of a bottom section while its top edge `id` is dragged (None: it isn't). Measured from the pointer to the
+/// section's fixed bottom edge, not by adding up movements: past a limit the edge waits for the pointer to come back.
+/// `grab` keeps where on the handle the drag began. Call before the section is laid out.
+pub fn dragged_height(ui: &Ui, id: egui::Id, grab: &mut f32, min: f32, max: f32) -> Option<f32> {
+    let r = ui.ctx().read_response(id)?;
+    if !r.dragged() && !r.drag_stopped() {
+        return None;
+    }
+    if r.drag_started() {
+        *grab = ui.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.y - r.rect.center().y);
+    }
+    let y = r.interact_pointer_pos()?.y;
+    Some(height_at(ui.available_rect_before_wrap().bottom(), y, *grab, min, max))
+}
+
+fn height_at(bottom: f32, pointer: f32, grab: f32, min: f32, max: f32) -> f32 {
+    (bottom - (pointer - grab)).clamp(min, max)
+}
+
 impl Files {
     pub fn new() -> Self {
         let prefs = std::fs::read_to_string(prefs_path()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or_default();
@@ -187,6 +208,7 @@ impl Files {
             last_check: Instant::now(),
             open: prefs["open"].as_bool().unwrap_or(true),
             height: prefs["height"].as_f64().map_or(200.0, |h| h as f32).clamp(MIN_OPEN_H, 900.0),
+            grab: 0.0,
             selected: None,
             global: prefs["lock"].as_str().map(String::from),
             lock_shown: LockScope::Off,
@@ -301,6 +323,12 @@ impl Files {
             return action;
         }
         let max_h = max_h.max(MIN_OPEN_H);
+        let grip_id = egui::Id::new("files-resize");
+        if !fill {
+            if let Some(h) = dragged_height(ui, grip_id, &mut self.grab, MIN_OPEN_H, max_h) {
+                self.height = h;
+            }
+        }
         let h = if fill { max_h } else { self.height.clamp(MIN_OPEN_H, max_h) };
         let r = egui::Panel::bottom("files-open").resizable(false).exact_size(h).frame(frame).show(ui, |ui| {
             self.header(ui, &mut action, cd);
@@ -311,13 +339,10 @@ impl Files {
         if !fill {
             let top = r.response.rect.top();
             let grip = egui::Rect::from_x_y_ranges(r.response.rect.x_range(), top - 3.0..=top + 3.0);
-            let g = ui.interact(grip, egui::Id::new("files-resize"), Sense::drag());
+            let g = ui.interact(grip, grip_id, Sense::drag());
             if g.hovered() || g.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 ui.painter().hline(grip.x_range(), top, egui::Stroke::new(2.0, Color32::from_rgb(110, 130, 200)));
-            }
-            if g.dragged() {
-                self.height = (self.height.min(max_h) - g.drag_delta().y).clamp(MIN_OPEN_H, max_h);
             }
             if g.drag_stopped() {
                 self.save_prefs();
@@ -416,7 +441,7 @@ impl Files {
         let font = egui::FontId::proportional(12.5);
         let sel = self.selected.as_deref();
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().id_salt("files-scroll").auto_shrink([false, false]).show_rows(ui, ROW_H, self.rows.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("files-scroll").min_scrolled_height(0.0).auto_shrink([false, false]).show_rows(ui, ROW_H, self.rows.len(), |ui, range| {
             for row in &self.rows[range] {
                 let l = &self.listings[row.dir as usize];
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
@@ -519,6 +544,16 @@ pub fn cd_command(dir: &Path, cmd: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragged_edge_stays_under_the_pointer() {
+        let h = |y| height_at(500.0, y, 2.0, 80.0, 200.0);
+        assert_eq!(h(402.0), 100.0);
+        assert_eq!(h(50.0), 200.0);
+        assert_eq!(h(202.0), 200.0, "still past the top limit on the way back");
+        assert_eq!(h(490.0), 80.0);
+        assert_eq!(h(402.0), 100.0, "same place, same height");
+    }
 
     #[test]
     fn names_sort_naturally_and_folders_first() {

@@ -182,6 +182,10 @@ pub struct App {
     last_title: String,
     last_waiting: usize,
     pending_close: Vec<PaneId>,
+    /// Shells that were killed from outside: when to replace them, and what their pane was (see `pane_meta`).
+    killed: HashMap<PaneId, (Instant, Value)>,
+    /// Claude sessions that ended without the user quitting them (id, directory), perhaps along with their shell.
+    cut_off: HashMap<PaneId, (Instant, String, String)>,
     doc_picker: Option<DocPicker>,
     /// A docs chip clicked this frame (pane, chip rect, on the agents-panel card).
     chip_click: Option<(PaneId, Rect, bool)>,
@@ -322,6 +326,8 @@ impl App {
             last_title: String::new(),
             last_waiting: 0,
             pending_close: Vec::new(),
+            killed: HashMap::new(),
+            cut_off: HashMap::new(),
             doc_picker: None,
             chip_click: None,
             dev: std::env::var_os("SCUTTLE_DEV").is_some(),
@@ -391,11 +397,14 @@ impl App {
                 let meta = &ws["panes"][id.to_string()];
                 let claude = meta["claude"].as_bool().unwrap_or(false);
                 let label = meta["label"].as_str().map(String::from).unwrap_or_else(|| "shell".into());
-                self.panes.insert(id, Pane::new(id, h, client.clone(), claude, label));
+                let mut p = Pane::new(id, h, client.clone(), claude, label);
+                p.one_off = meta["one_off"].as_bool().unwrap_or(false);
+                self.panes.insert(id, p);
             }
         }
-        // A fresh daemon (first start after a reboot or crash) rebuilds the last layout kept on disk.
-        let saved = self.restore_from.take().or_else(|| if client.welcome.workspace.is_none() { read_layout() } else { None });
+        // A daemon without shells (first start after a reboot or crash, or they were all killed while no window was
+        // open) gets the last layout kept on disk; closing the last tab on purpose removed that file.
+        let saved = self.restore_from.take().or_else(|| if client.welcome.panes.is_empty() { read_layout() } else { None });
         match saved.filter(|_| client.welcome.panes.is_empty()) {
             Some(saved) => {
                 let ws = self.respawn_from(&saved);
@@ -433,7 +442,6 @@ impl App {
     /// Recreate the panes of a saved layout in a fresh daemon: shells start in their last directory and
     /// Claude panes resume their conversation. Returns the layout rewritten for the new pane ids.
     fn respawn_from(&mut self, saved: &Value) -> Value {
-        let cd = |dir: &str| format!("Set-Location -LiteralPath '{}'; ", dir.replace('\'', "''"));
         let mut ids: HashMap<PaneId, PaneId> = HashMap::new();
         let mut meta_out = serde_json::Map::new();
         for t in saved["tabs"].as_array().into_iter().flatten() {
@@ -446,10 +454,7 @@ impl App {
                     continue; // feeds and documents are not shells
                 }
                 let label = meta["label"].as_str().map(String::from);
-                let (cmd, claude) = match (meta["claude_session"].as_str(), meta["claude_cwd"].as_str().or(meta["cwd"].as_str())) {
-                    (Some(sid), dir) => (Some(format!("{}claude --resume {sid}", dir.map(cd).unwrap_or_default())), true),
-                    (None, dir) => (dir.map(|d| cd(d).trim_end_matches("; ").to_string()), false),
-                };
+                let (cmd, claude) = respawn_cmd(meta);
                 if let Some(new) = self.spawn_pane(cmd.as_deref(), claude, label) {
                     ids.insert(old, new);
                     meta_out.insert(new.to_string(), meta.clone());
@@ -471,6 +476,54 @@ impl App {
         serde_json::json!({
             "tabs": tabs, "active": saved["active"], "panes": meta_out, "auto_feed": saved["auto_feed"],
             "feeds": [], "anchors": [], "docs": detached, "next_feed": saved["next_feed"], "next_doc": saved["next_doc"],
+        })
+    }
+
+    /// Put new shells in the place of ones that were killed from outside, Claude conversations resumed.
+    fn revive_killed(&mut self) {
+        let mut due: Vec<PaneId> = self.killed.iter().filter(|(_, (at, _))| *at <= Instant::now()).map(|(id, _)| *id).collect();
+        due.sort();
+        let (mut n, mut first) = (0, None);
+        for old in due {
+            let Some((_, meta)) = self.killed.remove(&old) else { continue };
+            let (cmd, claude) = respawn_cmd(&meta);
+            let Some(new) = self.spawn_pane(cmd.as_deref(), claude, meta["label"].as_str().map(String::from)) else {
+                self.killed.insert(old, (Instant::now() + Duration::from_secs(30), meta));
+                break; // spawning can take seconds to fail: the others wait for the next frame
+            };
+            let map = |id: PaneId| if id == old { new } else { id };
+            for t in &mut self.tabs {
+                t.root.map_ids(&map);
+                t.focused = map(t.focused);
+                t.zoom = t.zoom.map(map);
+            }
+            self.side_anchor = self.side_anchor.drain().map(|(k, v)| (map(k), map(v))).collect();
+            if let Some(cwd) = self.pane_cwd.remove(&old) {
+                self.pane_cwd.insert(new, cwd);
+            }
+            self.close_pane(old); // no longer in any tab: only forgets it and its feeds
+            n += 1;
+            first.get_or_insert(new);
+        }
+        if let Some(pane) = first {
+            let text = format!("Windows closed {n} shell{} (a PowerShell update does this). Reopened, with Claude conversations resumed.", if n == 1 { "" } else { "s" });
+            self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text, doc: false });
+        }
+    }
+
+    /// What it takes to bring a pane back in a new shell.
+    fn pane_meta(&self, id: PaneId, p: &Pane) -> Value {
+        if let Some((_, meta)) = self.killed.get(&id) {
+            return meta.clone();
+        }
+        let sess = self.sessions.get(&id);
+        serde_json::json!({
+            "label": p.label,
+            "claude": p.launched_claude,
+            "one_off": p.one_off,
+            "cwd": self.pane_cwd.get(&id),
+            "claude_session": sess.map(|s| &s.session_id).filter(|s| !s.is_empty()),
+            "claude_cwd": sess.map(|s| &s.cwd).filter(|s| !s.is_empty()),
         })
     }
 
@@ -557,18 +610,7 @@ impl App {
         let panes: serde_json::Map<String, Value> = self
             .panes
             .iter()
-            .map(|(id, p)| {
-                let sess = self.sessions.get(id);
-                let v = serde_json::json!({
-                    "label": p.label,
-                    "claude": p.launched_claude,
-                    // what a restarting update needs to bring the pane back
-                    "cwd": self.pane_cwd.get(id),
-                    "claude_session": sess.map(|s| &s.session_id).filter(|s| !s.is_empty()),
-                    "claude_cwd": sess.map(|s| &s.cwd).filter(|s| !s.is_empty()),
-                });
-                (id.to_string(), v)
-            })
+            .map(|(id, p)| (id.to_string(), self.pane_meta(*id, p)))
             .collect();
         serde_json::json!({
             "tabs": self.tabs.iter().map(|t| {
@@ -628,6 +670,9 @@ impl App {
     fn split_pane(&mut self, target: PaneId, dir: Dir, ratio: f32, cmd: Option<&str>, claude: bool, label: Option<String>) -> Option<PaneId> {
         let ti = self.tab_of(target)?;
         let id = self.spawn_pane(cmd, claude, label)?;
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.one_off = cmd.is_some() && !claude;
+        }
         self.tabs[ti].root.split(target, id, dir, ratio);
         Some(id)
     }
@@ -790,6 +835,9 @@ impl App {
         let Some(ti) = self.tab_of(parent) else { return };
         let anchor = self.side_anchor.get(&parent).copied().filter(|a| self.tabs[ti].root.contains(*a));
         let Some(id) = self.spawn_pane(Some(cmd), false, label) else { return };
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.one_off = true;
+        }
         let root = &mut self.tabs[ti].root;
         let placed = match anchor {
             Some(a) => root.stack_push(a, id),
@@ -804,6 +852,8 @@ impl App {
 
     fn close_pane(&mut self, id: PaneId) {
         self.remove_pane(id);
+        self.killed.remove(&id);
+        self.cut_off.remove(&id);
         self.details.remove(&id);
         self.feeds.remove(&id);
         self.docs.remove(&id);
@@ -1414,6 +1464,9 @@ impl App {
         let sid = p["session_id"].as_str().unwrap_or("");
         let cwd = p["cwd"].as_str().unwrap_or("");
         if ev == "SessionEnd" {
+            if p["reason"].as_str() == Some("other") && !replay {
+                self.cut_off.insert(pane, (Instant::now(), sid.into(), cwd.into()));
+            }
             self.sessions.remove(&pane);
             let feeds: Vec<PaneId> = self.feeds.iter().filter(|(_, f)| f.parent == pane).map(|(i, _)| *i).collect();
             for f in feeds {
@@ -3100,7 +3153,25 @@ impl eframe::App for App {
         // Reap panes whose process exited.
         let dead: Vec<PaneId> = if lost { Vec::new() } else { self.panes.iter().filter(|(_, p)| p.has_exited()).map(|(id, _)| *id).collect() };
         for id in dead {
-            self.close_pane(id);
+            if self.killed.contains_key(&id) {
+                continue;
+            }
+            let p = &self.panes[&id];
+            // Its Claude may have reported its end just before the shell's was noticed.
+            let cut = self.cut_off.get(&id).filter(|(at, ..)| at.elapsed() < Duration::from_secs(5));
+            if !p.was_killed(self.sessions.contains_key(&id)) && cut.is_none() {
+                self.close_pane(id);
+                continue;
+            }
+            let mut meta = self.pane_meta(id, p);
+            if let Some((_, sid, cwd)) = cut.filter(|_| meta["claude_session"].is_null()) {
+                meta["claude_session"] = sid.as_str().into();
+                meta["claude_cwd"] = cwd.as_str().into();
+            }
+            self.killed.insert(id, (Instant::now() + p.revive_delay(), meta));
+        }
+        if !lost && !self.killed.is_empty() {
+            self.revive_killed();
         }
         // Auto-close finished subagent feeds after a while.
         let stale: Vec<PaneId> = self
@@ -4040,6 +4111,16 @@ fn layout_path() -> std::path::PathBuf {
     crate::proto::base_dir().join("layout.json")
 }
 
+/// The PowerShell command (and whether it is Claude) that brings back a pane saved by `pane_meta`.
+fn respawn_cmd(meta: &Value) -> (Option<String>, bool) {
+    let cd = |dir: &str| format!("Set-Location -LiteralPath '{}'", dir.replace('\'', "''"));
+    let dir = meta["claude_cwd"].as_str().or(meta["cwd"].as_str()).map(cd);
+    match meta["claude_session"].as_str() {
+        Some(sid) => (Some(format!("{}claude --resume {sid}", dir.map(|d| d + "; ").unwrap_or_default())), true),
+        None => (dir, false),
+    }
+}
+
 fn read_layout() -> Option<Value> {
     std::fs::read_to_string(layout_path()).ok().and_then(|t| serde_json::from_str(&t).ok())
 }
@@ -4077,6 +4158,15 @@ mod tests {
         assert_eq!(saved_window(&serde_json::json!({ "win": 4, "win_rect": [1, 2] })), (4, None));
         // A tab of the main window ignores a stray rect.
         assert_eq!(saved_window(&serde_json::json!({ "win_rect": [1, 2, 3, 4] })), (0, None));
+    }
+
+    #[test]
+    fn panes_come_back_where_they_were() {
+        let m = serde_json::json!({ "cwd": "C:\\it's", "claude_session": null, "claude_cwd": null });
+        assert_eq!(respawn_cmd(&m), (Some("Set-Location -LiteralPath 'C:\\it''s'".into()), false));
+        let m = serde_json::json!({ "cwd": "C:\\a", "claude_session": "abc", "claude_cwd": "C:\\b" });
+        assert_eq!(respawn_cmd(&m), (Some("Set-Location -LiteralPath 'C:\\b'; claude --resume abc".into()), true));
+        assert_eq!(respawn_cmd(&Value::Null), (None, false));
     }
 
     #[test]

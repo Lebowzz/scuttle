@@ -118,7 +118,7 @@ const C_QUOTES: &[Quote] = &[("\"", "\"", false, true), ("'", "'", false, true)]
 const JS_QUOTES: &[Quote] = &[("\"", "\"", false, true), ("'", "'", false, true), ("`", "`", true, true)];
 const PY_QUOTES: &[Quote] = &[("\"\"\"", "\"\"\"", true, true), ("'''", "'''", true, true), ("\"", "\"", false, true), ("'", "'", false, true)];
 
-const RUST: Lang = Lang {
+static RUST: Lang = Lang {
     line: &["//"],
     block: Some(("/*", "*/")),
     quotes: &[("\"", "\"", true, true), ("'", "'", false, true)],
@@ -132,7 +132,7 @@ const RUST: Lang = Lang {
     lifetimes: true,
 };
 
-const C: Lang = Lang {
+static C: Lang = Lang {
     line: &["//"],
     block: Some(("/*", "*/")),
     quotes: C_QUOTES,
@@ -147,7 +147,7 @@ const C: Lang = Lang {
 };
 
 /// C#, Java, Kotlin, Swift, Dart, Scala…
-const CLIKE: Lang = Lang {
+static CLIKE: Lang = Lang {
     line: &["//"],
     block: Some(("/*", "*/")),
     quotes: &[("\"\"\"", "\"\"\"", true, true), ("\"", "\"", false, true), ("'", "'", false, true)],
@@ -161,7 +161,7 @@ const CLIKE: Lang = Lang {
     lifetimes: false,
 };
 
-const JS: Lang = Lang {
+static JS: Lang = Lang {
     line: &["//"],
     block: Some(("/*", "*/")),
     quotes: JS_QUOTES,
@@ -175,7 +175,7 @@ const JS: Lang = Lang {
     lifetimes: false,
 };
 
-const GO: Lang = Lang {
+static GO: Lang = Lang {
     line: &["//"],
     block: Some(("/*", "*/")),
     quotes: &[("\"", "\"", false, true), ("'", "'", false, true), ("`", "`", true, false)],
@@ -189,7 +189,7 @@ const GO: Lang = Lang {
     lifetimes: false,
 };
 
-const PY: Lang = Lang {
+static PY: Lang = Lang {
     line: &["#"],
     block: None,
     quotes: PY_QUOTES,
@@ -203,7 +203,7 @@ const PY: Lang = Lang {
     lifetimes: false,
 };
 
-const PS: Lang = Lang {
+static PS: Lang = Lang {
     line: &["#"],
     block: Some(("<#", "#>")),
     quotes: &[("@\"", "\"@", true, false), ("@'", "'@", true, false), ("\"", "\"", true, false), ("'", "'", true, false)],
@@ -217,7 +217,7 @@ const PS: Lang = Lang {
     lifetimes: false,
 };
 
-const SH: Lang = Lang {
+static SH: Lang = Lang {
     line: &["#"],
     block: None,
     quotes: &[("\"", "\"", true, true), ("'", "'", true, false)],
@@ -229,7 +229,7 @@ const SH: Lang = Lang {
     lifetimes: false,
 };
 
-const SQL: Lang = Lang {
+static SQL: Lang = Lang {
     line: &["--"],
     block: Some(("/*", "*/")),
     quotes: &[("'", "'", true, false), ("\"", "\"", false, false)],
@@ -243,17 +243,17 @@ const SQL: Lang = Lang {
     lifetimes: false,
 };
 
-const CSS: Lang = Lang { line: &[], block: Some(("/*", "*/")), quotes: C_QUOTES, keywords: &["!important"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
+static CSS: Lang = Lang { line: &[], block: Some(("/*", "*/")), quotes: C_QUOTES, keywords: &["!important"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
 
-const JSON: Lang = Lang { line: &["//"], block: Some(("/*", "*/")), quotes: &[("\"", "\"", false, true)], keywords: &["false", "null", "true"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
+static JSON: Lang = Lang { line: &["//"], block: Some(("/*", "*/")), quotes: &[("\"", "\"", false, true)], keywords: &["false", "null", "true"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
 
 /// TOML, INI, .conf, .properties…
-const CONF: Lang = Lang { line: &["#", ";"], block: None, quotes: PY_QUOTES, keywords: &["false", "true"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
+static CONF: Lang = Lang { line: &["#", ";"], block: None, quotes: PY_QUOTES, keywords: &["false", "true"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
 
-const YAML: Lang = Lang { line: &["#"], block: None, quotes: C_QUOTES, keywords: &["false", "no", "null", "true", "yes", "~"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
+static YAML: Lang = Lang { line: &["#"], block: None, quotes: C_QUOTES, keywords: &["false", "no", "null", "true", "yes", "~"], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
 
 /// Makefiles, Dockerfiles, CMake, .gitignore…: just `#` comments, strings and a few words.
-const HASH: Lang = Lang {
+static HASH: Lang = Lang {
     line: &["#"],
     block: None,
     quotes: C_QUOTES,
@@ -265,7 +265,7 @@ const HASH: Lang = Lang {
     lifetimes: false,
 };
 
-const LUA: Lang = Lang {
+static LUA: Lang = Lang {
     line: &["--"],
     block: None,
     quotes: C_QUOTES,
@@ -277,7 +277,7 @@ const LUA: Lang = Lang {
     lifetimes: false,
 };
 
-const BAT: Lang = Lang {
+static BAT: Lang = Lang {
     line: &["rem ", "::"],
     block: None,
     quotes: &[("\"", "\"", false, false)],
@@ -289,7 +289,7 @@ const BAT: Lang = Lang {
     lifetimes: false,
 };
 
-const XML: Lang = Lang { line: &[], block: Some(("<!--", "-->")), quotes: &[("\"", "\"", true, false)], keywords: &[], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
+static XML: Lang = Lang { line: &[], block: Some(("<!--", "-->")), quotes: &[("\"", "\"", true, false)], keywords: &[], ci: false, types: false, dollar: false, dash_ops: false, lifetimes: false };
 
 /// The language family of a file, by extension (or name); None for plain text.
 pub fn lang_for(path: &Path) -> Option<&'static Lang> {

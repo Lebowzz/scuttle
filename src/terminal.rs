@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
@@ -88,6 +88,11 @@ pub struct Pane {
     pub label: String,
     pub claude: ClaudeState,
     pub state_since: Instant,
+    /// Runs a command of its own (`scut ctl run`): ending by itself is normal, it is not brought back.
+    pub one_off: bool,
+    born: Instant,
+    /// When Enter or Ctrl+D was last sent: a shell ending right after was told to.
+    last_enter: std::cell::Cell<Option<Instant>>,
 }
 
 impl Pane {
@@ -108,10 +113,16 @@ impl Pane {
             label,
             claude: ClaudeState::None,
             state_since: Instant::now(),
+            one_off: false,
+            born: Instant::now(),
+            last_enter: std::cell::Cell::new(None),
         }
     }
 
     pub fn write(&self, bytes: &[u8]) {
+        if bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 4)) {
+            self.last_enter.set(Some(Instant::now()));
+        }
         // Typing while scrolled back in history jumps to the live screen, like every terminal.
         if let Ok(mut t) = self.term.lock() {
             if t.grid().display_offset() > 0 {
@@ -144,6 +155,18 @@ impl Pane {
         self.title.lock().unwrap().clone()
     }
 
+    /// The shell ended without the user asking for it (Windows closes every pwsh when the Store updates PowerShell).
+    /// `in_claude`: a Claude session is running in it.
+    pub fn was_killed(&self, in_claude: bool) -> bool {
+        killed(self.one_off, in_claude, self.last_enter.get().map(|t| t.elapsed()))
+    }
+
+    /// How long to wait before replacing a killed shell: whatever killed it may still be busy, and one that dies
+    /// at once is not retried in a tight loop.
+    pub fn revive_delay(&self) -> Duration {
+        Duration::from_secs(if self.born.elapsed() < Duration::from_secs(10) { 30 } else { 3 })
+    }
+
     pub fn has_exited(&self) -> bool {
         self.exited.load(Ordering::Relaxed)
     }
@@ -162,5 +185,25 @@ impl Pane {
             out.push(s.trim_end().to_string());
         }
         out
+    }
+}
+
+/// With Claude running Enter goes to Claude, so it says nothing about the shell.
+fn killed(one_off: bool, claude: bool, since_enter: Option<Duration>) -> bool {
+    claude || (!one_off && since_enter.map_or(true, |d| d > Duration::from_secs(5)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_exits_are_not_kills() {
+        let s = Duration::from_secs;
+        assert!(!killed(false, false, Some(s(1))), "exit + Enter");
+        assert!(killed(false, false, Some(s(60))));
+        assert!(killed(false, false, None));
+        assert!(killed(false, true, Some(s(1))), "a prompt was just sent to Claude");
+        assert!(!killed(true, false, None), "scut ctl run ended");
     }
 }

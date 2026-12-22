@@ -12,7 +12,8 @@ use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer
 
 /// Height of the header row: all the space the notes take while collapsed.
 pub const HEADER_H: f32 = 24.0;
-const MIN_OPEN_H: f32 = 72.0;
+/// Header plus the 64 points a scroll area insists on: any smaller and the text pushes the section around.
+const MIN_OPEN_H: f32 = 96.0;
 /// Notes text size; Ctrl +/-/0 change it while the notes have the keyboard (or the mouse, in the preview).
 const FONT: f32 = 13.0;
 const SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -39,6 +40,7 @@ pub struct Notes {
     error: Option<String>,
     pub open: bool,
     height: f32,
+    grab: f32,
     preview: bool,
     font: f32,
     /// Rendered-markdown cache, only while the preview is shown.
@@ -91,6 +93,7 @@ impl Notes {
             error: None,
             open: prefs["open"].as_bool().unwrap_or(true),
             height: prefs["height"].as_f64().map_or(130.0, |h| h as f32).clamp(MIN_OPEN_H, 600.0),
+            grab: 0.0,
             preview: prefs["preview"].as_bool().unwrap_or(false),
             font: prefs["font"].as_f64().map_or(FONT, |f| f as f32).clamp(8.0, 32.0),
             cache: None,
@@ -178,6 +181,12 @@ impl Notes {
         // Our own resize handle rather than egui's resizable panel: the preferred height stays ours, and a small
         // window only clamps what is shown (the preference is back when there is room again).
         let max_h = max_h.max(MIN_OPEN_H);
+        let grip_id = egui::Id::new("notes-resize");
+        if !fill {
+            if let Some(h) = crate::files::dragged_height(ui, grip_id, &mut self.grab, MIN_OPEN_H, max_h) {
+                self.height = h;
+            }
+        }
         let h = if fill { max_h } else { self.height.clamp(MIN_OPEN_H, max_h) };
         let r = egui::Panel::bottom("notes-open").resizable(false).exact_size(h).frame(frame).show(ui, |ui| {
             self.header(ui);
@@ -190,13 +199,10 @@ impl Notes {
         }
         let top = r.response.rect.top();
         let grip = egui::Rect::from_x_y_ranges(r.response.rect.x_range(), top - 3.0..=top + 3.0);
-        let g = ui.interact(grip, egui::Id::new("notes-resize"), egui::Sense::drag());
+        let g = ui.interact(grip, grip_id, egui::Sense::drag());
         if g.hovered() || g.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             ui.painter().hline(grip.x_range(), top, egui::Stroke::new(2.0, Color32::from_rgb(110, 130, 200)));
-        }
-        if g.dragged() {
-            self.height = (self.height.min(max_h) - g.drag_delta().y).clamp(MIN_OPEN_H, max_h);
         }
         if g.drag_stopped() {
             self.prefs_dirty = Some(Instant::now());

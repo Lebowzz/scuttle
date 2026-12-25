@@ -35,7 +35,9 @@ $hash = (Get-FileHash dist\Scuttle-Setup.exe -Algorithm SHA256).Hash.ToLower()
 "$tag (protocol $proto): {0}  ({1:n1} MB)" -f $hash, ((Get-Item dist\Scuttle-Setup.exe).Length / 1MB)
 
 if ($Publish) {
-  git tag -a $tag -m "Scuttle $version"
+  # The tag is public: never the personal email of the global git config.
+  git -c user.name=Lebowzz -c user.email=100530737+Lebowzz@users.noreply.github.com tag -a $tag -m "Scuttle $version"
+  if ($LASTEXITCODE) { throw "tagging failed" }
   git push origin $tag
   # Install steps go above the generated changelog.
   (Get-Content tools\release-notes.md -Raw).Replace("{tag}", $tag) | Set-Content dist\release-notes.md -Encoding ascii

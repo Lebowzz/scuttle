@@ -593,6 +593,8 @@ mod tests {
         assert_eq!(parse_config(Some(&std::fs::read_to_string(k.path()).unwrap())).0, defaults());
         // Unfocused: never looks.
         k.poll(false);
+        // Linux stamps files in steps of a few milliseconds: two writes within one look like the same version.
+        std::thread::sleep(Duration::from_millis(50));
         std::fs::write(k.path(), r#"{"ctrl+t": "send"}"#).unwrap();
         assert_eq!(k.poll(false), None);
         // Focus gained: looks at once and re-reads.

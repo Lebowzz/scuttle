@@ -25,8 +25,8 @@ if ($Publish) {
   if (git tag -l $tag) { throw "$tag already exists: bump the version in Cargo.toml and installer\Cargo.toml" }
   # The Linux download of exactly this commit, from CI (before anything is tagged).
   $linux = "scuttle-linux-x86_64"
-  $run = gh run list --workflow linux.yml --branch master --commit (git rev-parse HEAD) --status success --limit 1 --json databaseId --jq ".[0].databaseId"
-  if (-not $run) { throw "no successful Linux workflow run for this commit on master: wait for it (gh run list --workflow linux.yml)" }
+  $run = gh run list --workflow linux.yml --commit (git rev-parse HEAD) --status success --limit 1 --json databaseId --jq ".[0].databaseId"
+  if (-not $run) { throw "no successful Linux workflow run for this commit: wait for it (gh run list --workflow linux.yml)" }
   if (Test-Path dist\linux) { Remove-Item dist\linux -Recurse -Force }
   gh run download $run -n $linux -D dist\linux; if ($LASTEXITCODE) { throw "could not download the Linux build" }
   $sum = ((Get-Content "dist\linux\$linux.tar.gz.sha256" -Raw) -split "\s+")[0]

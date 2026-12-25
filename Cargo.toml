@@ -1,6 +1,6 @@
 [package]
 name = "scuttle"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 description = "A fast, tiny terminal for Claude Code: tabs, splits, persistent sessions and a live agents overview"
 repository = "https://github.com/Lebowzz/scuttle"

@@ -1,6 +1,6 @@
 # Builds the release app, then the installer that embeds it, and writes dist\Scuttle-Setup.exe + its SHA-256
 # and dist\update.json (version + daemon protocol, read by the in-app updater).
-# Publishing also attaches LICENSE and THIRD-PARTY-NOTICES.md, whose notices must accompany the binaries.
+# Publishing also attaches the Linux download, built and tested by the "Linux" workflow for the same commit, and LICENSE and THIRD-PARTY-NOTICES.md, whose notices must accompany the binaries.
 #
 #   tools\release.ps1             build only (any branch; use this on `sit` to test an installer)
 #   tools\release.ps1 -Publish    also tag vX.Y.Z and publish the GitHub release. Only from a clean,
@@ -23,6 +23,14 @@ if ($Publish) {
   git fetch origin master --tags
   if ((git rev-parse HEAD) -ne (git rev-parse origin/master)) { throw "master is not pushed / up to date with origin" }
   if (git tag -l $tag) { throw "$tag already exists: bump the version in Cargo.toml and installer\Cargo.toml" }
+  # The Linux download of exactly this commit, from CI (before anything is tagged).
+  $linux = "scuttle-linux-x86_64"
+  $run = gh run list --workflow linux.yml --branch master --commit (git rev-parse HEAD) --status success --limit 1 --json databaseId --jq ".[0].databaseId"
+  if (-not $run) { throw "no successful Linux workflow run for this commit on master: wait for it (gh run list --workflow linux.yml)" }
+  if (Test-Path dist\linux) { Remove-Item dist\linux -Recurse -Force }
+  gh run download $run -n $linux -D dist\linux; if ($LASTEXITCODE) { throw "could not download the Linux build" }
+  $sum = ((Get-Content "dist\linux\$linux.tar.gz.sha256" -Raw) -split "\s+")[0]
+  if ((Get-FileHash "dist\linux\$linux.tar.gz" -Algorithm SHA256).Hash -ne $sum) { throw "the Linux build does not match its SHA-256" }
 }
 
 cargo build --release -j 2; if ($LASTEXITCODE) { throw "app build failed" }
@@ -41,5 +49,5 @@ if ($Publish) {
   git push origin $tag
   # Install steps go above the generated changelog.
   (Get-Content tools\release-notes.md -Raw).Replace("{tag}", $tag) | Set-Content dist\release-notes.md -Encoding ascii
-  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json LICENSE THIRD-PARTY-NOTICES.md --target master --title "Scuttle $version" --notes-file dist\release-notes.md --generate-notes
+  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json "dist\linux\$linux.tar.gz" "dist\linux\$linux.tar.gz.sha256" LICENSE THIRD-PARTY-NOTICES.md --target master --title "Scuttle $version" --notes-file dist\release-notes.md --generate-notes
 }

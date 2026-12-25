@@ -5,6 +5,9 @@ integration but don't report folder changes.
 
 ## Install
 
+You need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). Download
+[scuttle-linux-x86_64.tar.gz](https://github.com/Lebowzz/scuttle/releases/latest/download/scuttle-linux-x86_64.tar.gz).
+
 Unpack `scuttle-linux-x86_64.tar.gz` and run `./install.sh`. It installs for your user only, without root:
 
 | What | Where |

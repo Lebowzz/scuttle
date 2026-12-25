@@ -2,12 +2,12 @@
 
 # Scuttle
 
-**A fast, tiny Windows terminal built for [Claude Code](https://claude.com/claude-code).**
+**A fast, tiny terminal for Windows and Linux, built for [Claude Code](https://claude.com/claude-code).**
 Tabs and splits like tmux, sessions that survive closing the window, and a live, animated overview of your Claude
 session and every subagent it spawns, with the project's git graph underneath.
 
 <p align="center"><a href="https://github.com/Lebowzz/scuttle/releases/latest/download/Scuttle-Setup.exe"><img src="docs/download.svg" width="340" alt="Download Scuttle-Setup.exe for Windows"></a></p>
-<p align="center"><sub>Windows 10 (1809) or newer · <a href="#install">Install steps</a> · <a href="https://github.com/Lebowzz/scuttle/releases">All versions</a></sub></p>
+<p align="center"><sub>Windows 10 (1809) or newer · <a href="docs/linux.md">Linux</a> · <a href="#install">Install steps</a> · <a href="https://github.com/Lebowzz/scuttle/releases">All versions</a></sub></p>
 
 <p align="center"><img src="docs/screenshot.png" alt="Scuttle: a shell pane, a Claude session with three subagents and their live feeds, and the git graph" width="900"></p>
 <p align="center"><sub>Screenshots show the real app with a demo project and simulated Claude activity.</sub></p>

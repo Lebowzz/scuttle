@@ -6,25 +6,33 @@
 Tabs and splits like tmux, sessions that survive closing the window, and a live, animated overview of your Claude
 session and every subagent it spawns, with the project's git graph underneath.
 
+<p align="center"><a href="https://github.com/Lebowzz/scuttle/releases/latest/download/Scuttle-Setup.exe"><img src="docs/download.svg" width="340" alt="Download Scuttle-Setup.exe for Windows"></a></p>
+<p align="center"><sub>Windows 10 (1809) or newer · <a href="#install">Install steps</a> · <a href="https://github.com/Lebowzz/scuttle/releases">All versions</a></sub></p>
+
 <p align="center"><img src="docs/screenshot.png" alt="Scuttle: a shell pane, a Claude session with two subagents, and the git graph" width="900"></p>
 <p align="center"><sub>A demo session with synthetic Claude events, in a scratch git repo. The UI is the real thing.</sub></p>
 
 ## Install
 
-1. Download **[Scuttle-Setup.exe](https://github.com/Lebowzz/scuttle/releases/latest/download/Scuttle-Setup.exe)**
-   from the [latest release](https://github.com/Lebowzz/scuttle/releases/latest) and run it.
-2. Open **Scuttle** from the Start Menu. Right-click its taskbar icon and choose *Pin to taskbar* to keep it there.
+1. **[Download Scuttle-Setup.exe](https://github.com/Lebowzz/scuttle/releases/latest/download/Scuttle-Setup.exe)**.
+2. Double-click it. If Windows says "Windows protected your PC", click *More info*, then *Run anyway*
+   ([why?](#why-windows-warns-you)).
+3. Open **Scuttle** from the Start Menu. Right-click its taskbar icon and choose *Pin to taskbar* to keep it there.
+
+That one file is all you need: no cloning, no *Code > Download ZIP*, no Rust. The folders above are the source code.
 
 It installs for your user only (no admin rights, nothing system-wide) into `%LOCALAPPDATA%\Programs\Scuttle`, adds a
 Start Menu shortcut, and shows up under *Settings > Apps* so you can uninstall it normally.
 You need Windows 10 (1809) or newer, and [Claude Code](https://claude.com/claude-code) installed if you want the agent
 features (the terminal works without it).
 
-> **Windows SmartScreen will warn you** ("Windows protected your PC") because the installer is not code-signed yet.
-> Click *More info*, then *Run anyway*. If you would rather not trust a binary, every release lists the file's SHA-256, and
-> the whole thing builds from this repo: see [Build from source](#build-from-source).
-
 Silent install and uninstall: `Scuttle-Setup.exe /S` and `"%LOCALAPPDATA%\Programs\Scuttle\uninstall.exe" /uninstall /S`.
+
+### Why Windows warns you
+
+The installer is not code-signed yet, so Windows SmartScreen does not recognise it. If you would rather not trust a
+binary, every release lists the file's SHA-256, and the whole thing builds from this repo: see
+[Build from source](#build-from-source).
 
 ## Why
 

@@ -37,5 +37,7 @@ $hash = (Get-FileHash dist\Scuttle-Setup.exe -Algorithm SHA256).Hash.ToLower()
 if ($Publish) {
   git tag -a $tag -m "Scuttle $version"
   git push origin $tag
-  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json LICENSE THIRD-PARTY-NOTICES.md --target master --title "Scuttle $version" --generate-notes
+  # Install steps go above the generated changelog.
+  (Get-Content tools\release-notes.md -Raw).Replace("{tag}", $tag) | Set-Content dist\release-notes.md -Encoding ascii
+  gh release create $tag dist\Scuttle-Setup.exe dist\Scuttle-Setup.exe.sha256 dist\update.json LICENSE THIRD-PARTY-NOTICES.md --target master --title "Scuttle $version" --notes-file dist\release-notes.md --generate-notes
 }

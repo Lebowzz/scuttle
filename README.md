@@ -9,8 +9,8 @@ session and every subagent it spawns, with the project's git graph underneath.
 <p align="center"><a href="https://github.com/Lebowzz/scuttle/releases/latest/download/Scuttle-Setup.exe"><img src="docs/download.svg" width="340" alt="Download Scuttle-Setup.exe for Windows"></a></p>
 <p align="center"><sub>Windows 10 (1809) or newer · <a href="#install">Install steps</a> · <a href="https://github.com/Lebowzz/scuttle/releases">All versions</a></sub></p>
 
-<p align="center"><img src="docs/screenshot.png" alt="Scuttle: a shell pane, a Claude session with two subagents, and the git graph" width="900"></p>
-<p align="center"><sub>A demo session with synthetic Claude events, in a scratch git repo. The UI is the real thing.</sub></p>
+<p align="center"><img src="docs/screenshot.png" alt="Scuttle: a shell pane, a Claude session with three subagents and their live feeds, and the git graph" width="900"></p>
+<p align="center"><sub>Screenshots show the real app with a demo project and simulated Claude activity.</sub></p>
 
 ## Install
 
@@ -42,97 +42,43 @@ binary, every release lists the file's SHA-256, and the whole thing builds from 
   is doing, the current tool, time and tool-call counts, laid out as an org chart.
 - **Sessions survive.** A small background daemon owns your shells. Close the window, reopen it, and your tabs, splits,
   scrollback and running Claude sessions are right where you left them.
-- **Light.** About 6 MB on disk and roughly 100 MB of RAM for the window.
-
-## Sessions survive the window
-
-`scuttle.exe` is a window that attaches to a background daemon (`scuttle.exe --daemon`, started automatically).
-The daemon owns every shell and a terminal emulator per pane. Closing the window only *detaches*: shells and Claude
-sessions keep running, output produced meanwhile is kept, and the next window restores tabs, splits, screen,
-scrollback and the agent overview. `Ctrl+Shift+Q` (twice) ends everything; `scuttle.exe --kill-daemon` does too.
-The daemon listens on 127.0.0.1 only, protected by a random token in `%LOCALAPPDATA%\scuttle\daemon.json`.
-Limits: restore is a screen snapshot (no re-wrapping of old scrollback; under a full-screen app only its screen is
-restored); `scut ctl` commands issued while detached are dropped; only one window is attached at a time.
-
-## Updates
-
-Scuttle checks GitHub for a newer release at start and every 6 hours (one `curl.exe` call; nothing runs in
-between). When there is one, a small **↑ Update** button appears next to **Agents**. Clicking it installs the
-new version in place and restarts the window, which re-attaches to the running daemon: tabs, shells and Claude
-sessions keep running, even mid-task. Only if a release changes the daemon protocol do sessions restart: the
-layout is saved, every pane comes back in its directory and each Claude chat is resumed (`claude --resume`). If
-Claude is busy at that moment you are asked first (update now, when idle, or cancel).
-Only releases tagged on `master` are offered (pre-releases and drafts never are; GitHub's compare API must confirm
-master contains the tag's commit, and if that check can't be made nothing is offered). The installer is only run if
-it matches the release's published `Scuttle-Setup.exe.sha256`. If a newer build is already installed on disk (by
-another window, or a test installer you ran from `sit`), the button only offers to restart into it.
-
-## Footprint
-
-Release build: ~6 MB exe; window ~95 MB RAM at idle (~110 MB after 20k lines and several panes), session daemon
-~20-30 MB, ~0.2% CPU idle. It renders with OpenGL (not wgpu: that alone cost ~250 MB), with vsync off and frames paced by
-the app, and release builds use LTO + strip. Scrollback is 5k lines per pane. A slim stats strip in the agents panel
-shows live CPU (60 s graph), RAM, scuttle's own memory and free disk.
+- **Light.** About 18 MB installed, and about 45 MB of RAM for a fresh window.
 
 ## What it does
 
-- **Terminal:** ConPTY shell panes, full VT emulation (`alacritty_terminal`), truecolor, 5k-line scrollback,
-  mouse selection (drag / double-click word / triple-click line), copy on select, right-click paste, Ctrl+C / Ctrl+V, scrolled-back indicator.
-  Apps that turn on mouse reporting (Claude Code, vim, htop…) get clicks, drags and the wheel; hold Shift to select
-  or right-click paste there instead. Ctrl+click opens links (OSC 8 hyperlinks and plain `http(s)://` URLs; hold Ctrl
-  to see them underlined): web links in your browser, `.md` / `.html` files in the document viewer, other files in
-  their default app.
-  Box-drawing and block characters are drawn procedurally so lines and Claude's logo are seamless.
-- **Multiplexer:** tabs, side-by-side and stacked splits with draggable dividers, pane zoom, pane name tags.
-  Click a pane's name tag (shown when a tab has several panes) for its menu: **Move to new tab**, **Move to new
-  window**, or **Move to tab ▸** another tab (also a tab in its own window, so panes move both ways). The shell or
-  Claude session keeps running untouched; its subagent feeds move with it.
-- **Rearrange panes:** drag a pane's name tag, or hold `Ctrl+Alt` and drag anywhere in a pane, onto a side of
-  another pane to put it there, or onto its middle to swap the two; this works across windows too. Drop it on the
-  tab bar for a tab of its own, on a tab to join it, or on another window's title bar to join that window's tab.
-  Holding `Ctrl+Alt` marks every pane with "drag to move", so you see it was picked up. The pane menu also has **Side by side ⇄
-  stacked**, **Swap with ▸** and **Close pane** (`Ctrl+W`; the rest of the tab stays).
-- **More windows:** right-click a tab > **Move to new window** (or `Ctrl+Shift+M` on a lone pane) gives it its own
-  OS window: a full terminal (typing, mouse, scrolling, selection, shortcuts, Claude state). **⇱ Back to main
-  window** in that window, `Ctrl+Shift+M` there, or just closing it puts the tab back in the main window: closing
-  never ends its sessions. The `⧉ N` button next to `+` lists these windows. They are saved with the layout, so
-  they reopen in place after closing Scuttle or a reboot.
-- **Shells that get killed come back:** when something outside Scuttle ends your shells (a Microsoft Store update of
-  PowerShell closes every `pwsh`), they reopen in place and Claude conversations resume. `exit` still closes a pane.
-- **Document viewer:** `scut open notes.md` (or drop a file on the window) shows rendered markdown in a pane
-  beside your shell; `.html` files get a readable text preview plus a one-click "open in browser". The ⧉ button
-  pops a document out into its own window (⇲ Dock puts it back). Documents reload when the file changes, and
-  relative links to other `.md` / `.html` files open in place.
-- **Code viewer:** any other text file (`.rs`, `.py`, `.ts`, `.json`, `.toml`, `.ps1`, `.log`, `.txt`, extension-less…) opens
-  read-only in the same kind of pane, through `scut open`, a drop or the folder view: line numbers, light syntax colouring
-  (a tiny built-in tokenizer: keywords, strings, comments, numbers for ~20 language families), horizontal scrolling,
-  Ctrl+F find (Enter / Shift+Enter step through hits), mouse selection + Ctrl+C. Only the visible lines are laid out;
-  files over 5 MB open truncated, binary files are refused. It follows the file as it changes (a log at its end stays there).
-- **Folder view:** the `Files` section of the agents panel shows the focused project's tree (repo root, else the shell's
-  folder). Click a folder to expand it (read only then), a file to view it; `target`, `node_modules`, `.git` and hidden
-  entries are dimmed. Right-click a folder for `cd here` (into the focused shell), `Open in Explorer` or `Copy path`.
-  Expanded folders are re-read when they change (one stat each every 2 s while visible); collapsed or hidden, it does no IO.
-  `⬆` goes up one folder (anywhere on the disk); right-click a folder > `Show from here` makes it the top. The lock
-  button keeps the view where it is: **Lock for this tab** (its splits all show that folder, other tabs follow their
-  own) or **Lock everywhere** (every tab and split); **Follow the focused pane** unlocks.
-- **Documents from the chat:** when Claude (or a subagent) writes or edits a `.md` / `.html` file, a `📄 N` chip
-  appears on that Claude pane and on its card in the agents panel, highlighted while some were never opened.
-  Click it to pick one: `open` shows it beside the pane, `⧉` pops it out into its own window. Up to 20 files per
-  chat, most recent first; nothing opens on its own. Only files written with Claude's Write / Edit tools are seen
-  (not ones a shell command creates).
-- **Claude integration (automatic):** every pane gets a `claude` function that launches Claude Code with
-  hooks and a short system prompt describing the terminal. Nothing is written to your Claude settings.
-  - Agents panel: an animated pixel critter per session and per subagent (state: working / needs you / idle / done),
-    with brief, current tool, elapsed time and tool-call count. The orchestrator sits on top and its subagents are
-    laid out in a row beneath it. The lower half shows the project's git graph (branches, merges, tags, HEAD,
-    uncommitted changes) when the project is a git repo.
-  - Pick what the panel shows with the `⋯` button next to "Agents" (or right-click the panel): counts, system
-    stats, agent cards, git, files, notes. Hidden parts take no room and do no work (no sampling, no git polling); the
-    choice is remembered.
-  - A live feed window opens for every subagent, side by side in a strip under the parent pane.
-  - "Needs you" banner + tab highlight when a permission prompt is waiting (`Ctrl+Shift+J` jumps to it).
-- **For Claude to use** (on PATH inside the terminal as `scut`):
-  `scut open <file>`, `scut ctl run --name dev <cmd>` (side pane), `scut ctl split [h|v] [cmd]`, `scut ctl notify "msg"`, `scut ctl title "x"`.
+- **Tabs and splits:** drag panes to rearrange them, or move them to their own window.
+- **Agents panel:** see what each Claude session and subagent is doing, and jump to the one that needs you.
+- **Git graph:** branches, merges and uncommitted changes of the project you are in.
+- **Folder view:** browse the project and click a file to open it.
+- **Document and code viewer:** read markdown and code beside your shell, including the documents Claude writes.
+- **Mouse-friendly:** select to copy, right-click to paste, Ctrl+click to open links.
+- **Side panes for Claude:** it can open files, run a dev server or notify you.
+
+**[All features in detail](docs/features.md)**
+
+**See which agent needs you**
+
+<p align="center"><img src="docs/agents.png" alt="Agents panel: one subagent working, one waiting for permission, one done" width="600"></p>
+
+**Read documents and code beside your shell**
+
+<p align="center"><img src="docs/documents.png" alt="A shell, a rendered markdown document, a code file and the folder view" width="900"></p>
+
+**Split a tab into as many panes as you need**
+
+<p align="center"><img src="docs/splits.png" alt="One tab split into three shell panes" width="900"></p>
+
+## Good to know
+
+- **Closing the window ends nothing.** Your shells and Claude sessions keep running; open Scuttle again to pick up where
+  you left off. To really quit, press `Ctrl+Shift+Q` twice.
+- **Updates are one click.** An **↑ Update** button appears next to **Agents** when there is a new version. Your sessions
+  normally keep running; if an update has to restart them, your layout and Claude chats come back.
+- **It stays small.** About 18 MB installed. In Task Manager, a fresh window takes about 45 MB of RAM and a busy one about
+  85 MB, plus 3 to 35 MB for the background process.
+
+More on [sessions](docs/features.md#sessions), [updates](docs/features.md#updates) and
+[resource use](docs/features.md#resource-use).
 
 ## Shortcuts
 

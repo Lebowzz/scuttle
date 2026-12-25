@@ -134,6 +134,12 @@ struct Notice {
     doc: bool,
 }
 
+/// The least height, in the agents panel, of the agent cards, of the handle below them (with its spacing) and of the
+/// git graph (its header and two commits).
+const AGENTS_MIN_H: f32 = 60.0;
+const SPLIT_H: f32 = 13.0;
+const GIT_MIN_H: f32 = 76.0;
+
 pub struct App {
     ctx: egui::Context,
     tabs: Vec<Tab>,
@@ -184,6 +190,8 @@ pub struct App {
     /// Share of the agents panel (above the notes) given to the agent cards; the git graph gets the rest.
     /// Dragged with the handle between them, saved with the workspace.
     git_split: f32,
+    /// Where the handle between them was drawn last (test automation).
+    split_rect: Rect,
     show_help: bool,
     /// Keyboard shortcuts (defaults + keys.json, re-read when it changes).
     keys: Keys,
@@ -332,6 +340,7 @@ impl App {
             notes_root: (String::new(), String::new()),
             auto_feed: true,
             git_split: 0.52,
+            split_rect: Rect::NOTHING,
             show_help: false,
             keys,
             key_hits: Vec::new(),
@@ -547,7 +556,7 @@ impl App {
 
     fn restore_layout(&mut self, ws: &Value) {
         self.auto_feed = ws["auto_feed"].as_bool().unwrap_or(true);
-        self.git_split = ws["git_split"].as_f64().map_or(0.52, |v| (v as f32).clamp(0.1, 0.9));
+        self.git_split = ws["git_split"].as_f64().map_or(0.52, |v| (v as f32).clamp(0.02, 0.98));
         self.next_feed = ws["next_feed"].as_u64().unwrap_or(0);
         let mut feed_meta: HashMap<PaneId, (PaneId, String)> = HashMap::new();
         for f in ws["feeds"].as_array().into_iter().flatten() {
@@ -1619,7 +1628,7 @@ impl App {
                     }
                 }
             }
-            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" | "files" | "drop" if self.dev => {
+            "doc" | "scroll" | "zoom" | "shot" | "send" | "key" | "dump" | "modes" | "mouse" | "chord" | "update" | "edit_keys" | "tab" | "claude_tab" | "close" | "split_h" | "split_v" | "type" | "press" | "paste" | "notes" | "move_pane" | "move_tab" | "win" | "back" | "state" | "files" | "panel" | "drop" if self.dev => {
                 // Commands act in the window picked with `win` (the main window by default).
                 self.key_win = self.dev_win;
                 self.dev_cmd(parent, cmd, &args);
@@ -1796,6 +1805,14 @@ impl App {
                         s.push_str(&format!("{name}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\n", r.left(), r.top(), r.width(), r.height()));
                     }
                     let _ = std::fs::write(file, s);
+                }
+            }
+            // panel FILE: top and bottom of the panel's sections, and the handle above the git graph, as JSON.
+            "panel" => {
+                if let Some(file) = args.first() {
+                    let y = |r: Rect| [r.top(), r.bottom()];
+                    let v = serde_json::json!({ "files": y(self.files.rect), "notes": y(self.notes.rect), "split": y(self.split_rect), "x": self.files.rect.left(), "git_split": self.git_split });
+                    let _ = std::fs::write(file, v.to_string());
                 }
             }
             // doc <detach|dock|close>: act on the first document viewer (detached windows can't get synthetic clicks).
@@ -2442,31 +2459,54 @@ impl App {
         if !sec.files {
             self.files.release();
         }
+        let git_on = sec.git && self.git.state.root.is_some();
+        // The least the agent cards and the git graph keep above the files and notes.
+        let above = match (sec.agents, git_on) {
+            (true, true) => AGENTS_MIN_H + SPLIT_H + GIT_MIN_H,
+            (true, false) => AGENTS_MIN_H,
+            (false, true) => GIT_MIN_H,
+            (false, false) => 24.0,
+        };
         if sec.notes {
-            // Along the bottom; never more than leaves the agents and the git graph a usable share of the panel.
-            // Alone, the notes take the whole panel.
+            // Along the bottom, at most half of the room. Alone, the notes take the whole panel. When the window is
+            // too low for everything the notes give way to the files, unless their edge is being dragged up.
             let fill = !sec.agents && !sec.git && !sec.files;
-            let max_notes = if fill { ui.available_height() } else { (ui.available_height() - 240.0).min(ui.available_height() * 0.5) };
+            let avail = ui.available_height();
+            let dragging = self.notes.dragging(ui);
+            let (want, min) = if sec.files { self.files.wanted() } else { (0.0, 0.0) };
+            let max_notes = if fill { avail } else { (avail - above - if dragging { min } else { want }).min(avail * 0.5) };
             self.notes.show(ui, max_notes, fill);
+            if dragging {
+                self.files.make_room(ui.available_height() - above);
+            } else {
+                self.files.save_if_changed();
+            }
         }
         if sec.files {
             // Above the notes; without the agent cards and the git graph it takes the rest of the panel.
             let fill = !sec.agents && !sec.git;
-            let max_files = if fill { ui.available_height() } else { (ui.available_height() - 360.0).min(ui.available_height() * 0.5) };
+            let max_files = ui.available_height() - if fill { 0.0 } else { above };
             let cd = self.cd_target().map(|_| ());
             let action = self.files.show(ui, max_files, fill, cd);
             self.files_action(action);
         }
+        if sec.files || sec.notes {
+            // Whatever is above never paints over the sections below, nor takes the pointer from their top edge.
+            let mut clip = ui.clip_rect();
+            clip.max.y = clip.max.y.min(ui.available_rect_before_wrap().bottom() - 3.0);
+            ui.set_clip_rect(clip);
+        }
         if !sec.agents && self.doc_picker.as_ref().is_some_and(|p| p.on_card) {
             self.doc_picker = None; // its chip went away with the cards
         }
-        let git_on = sec.git && self.git.state.root.is_some();
         let mut chip_click = None;
         let mut card_chip = None;
         if sec.agents {
             let avail = ui.available_height();
             // The agent cards get `git_split` of the height, but each side keeps a usable minimum.
-            let top_h = if git_on { (avail * self.git_split).clamp(80.0_f32.min(avail), (avail - 200.0).max(80.0).min(avail)) } else { avail };
+            let max_top = (avail - SPLIT_H - GIT_MIN_H).max(AGENTS_MIN_H).min(avail).max(0.0);
+            let top_h = if git_on { (avail * self.git_split).clamp(AGENTS_MIN_H.min(max_top), max_top) } else { avail };
+            let top_y = ui.cursor().top();
             self.agent_cards(ui, t, width, top_h, &mut jump, &mut chip_click, &mut card_chip);
             if git_on {
                 // Drag handle between the agent cards and the git graph (one hit-test per frame, nothing more).
@@ -2475,9 +2515,12 @@ impl App {
                 if active {
                     ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
-                if resp.dragged() && avail > 0.0 {
-                    self.git_split = ((top_h + resp.drag_delta().y) / avail).clamp(0.1, 0.9);
+                if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() && avail > 0.0 && resp.drag_delta().y != 0.0) {
+                    // From the pointer's place, not by adding up movements: past a limit the edge waits for it.
+                    let above_line = handle.center().y - top_y - top_h;
+                    self.git_split = ((p.y - top_y - above_line) / avail).clamp(0.02, 0.98);
                 }
+                self.split_rect = handle;
                 let y = handle.center().y;
                 let col = if active { Color32::from_rgb(110, 130, 200) } else { Color32::from_gray(50) };
                 ui.painter().line_segment([pos2(handle.left(), y), pos2(handle.right(), y)], egui::Stroke::new(if active { 2.0 } else { 1.0 }, col));
@@ -2504,7 +2547,7 @@ impl App {
     /// Claude session cards (subagents in a row under their orchestrator), or the empty-state critter.
     #[allow(clippy::too_many_arguments)]
     fn agent_cards(&self, ui: &mut Ui, t: f64, width: f32, top_h: f32, jump: &mut Option<PaneId>, chip_click: &mut Option<(PaneId, Rect, bool)>, card_chip: &mut Option<Rect>) {
-        egui::ScrollArea::vertical().id_salt("agents").max_height(top_h).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("agents").min_scrolled_height(0.0).max_height(top_h).auto_shrink([false, false]).show(ui, |ui| {
             let mut any = false;
             for tab in &self.tabs {
                 let mut leaves = Vec::new();
@@ -2839,8 +2882,12 @@ impl App {
         let mut hovered = None;
         let font = FontId::proportional(11.5);
         let dark = Color32::from_rgb(22, 23, 26);
-        // At most three names (the current branch first); the rest scroll, so the graph keeps the room.
-        egui::ScrollArea::vertical().id_salt("git_branches").max_height(BH * 3.0).auto_shrink([false, true]).show(ui, |ui| {
+        // At most three names (the current branch first), fewer when low; the rest scroll, so the graph keeps two rows.
+        let shown = ((ui.available_height() - 50.0) / BH).floor().clamp(0.0, 3.0);
+        if shown == 0.0 {
+            return None;
+        }
+        egui::ScrollArea::vertical().id_salt("git_branches").min_scrolled_height(0.0).max_height(BH * shown).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in 0..rows {
                 let b = if st.detached { i.checked_sub(1).map(|i| &st.branches[i]) } else { Some(&st.branches[i]) };
@@ -2943,7 +2990,7 @@ impl App {
                 _ => egui::Stroke::new(1.2, col.gamma_multiply(0.4)),
             }
         };
-        egui::ScrollArea::vertical().id_salt("git").auto_shrink([false, false]).show_rows(ui, RH, st.commits.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("git").min_scrolled_height(0.0).auto_shrink([false, false]).show_rows(ui, RH, st.commits.len(), |ui, range| {
             for i in range {
                 let (c, row) = (&st.commits[i], &st.rows[i]);
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), RH), Sense::hover());

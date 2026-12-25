@@ -23,6 +23,10 @@ pub fn edit_id() -> egui::Id {
     egui::Id::new("notes-edit")
 }
 
+fn grip_id() -> egui::Id {
+    egui::Id::new("notes-resize")
+}
+
 pub struct Notes {
     /// The project directory as last given, so an unchanged project costs one string compare per frame.
     project: String,
@@ -40,7 +44,9 @@ pub struct Notes {
     error: Option<String>,
     pub open: bool,
     height: f32,
-    grab: f32,
+    grip: crate::files::Grip,
+    /// Where the section was drawn last (test automation).
+    pub rect: egui::Rect,
     preview: bool,
     font: f32,
     /// Rendered-markdown cache, only while the preview is shown.
@@ -93,7 +99,8 @@ impl Notes {
             error: None,
             open: prefs["open"].as_bool().unwrap_or(true),
             height: prefs["height"].as_f64().map_or(130.0, |h| h as f32).clamp(MIN_OPEN_H, 600.0),
-            grab: 0.0,
+            grip: Default::default(),
+            rect: egui::Rect::NOTHING,
             preview: prefs["preview"].as_bool().unwrap_or(false),
             font: prefs["font"].as_f64().map_or(FONT, |f| f as f32).clamp(8.0, 32.0),
             cache: None,
@@ -170,20 +177,26 @@ impl Notes {
         self.path.as_ref()
     }
 
+    /// Whether the top edge is being dragged. Call before `show`.
+    pub fn dragging(&mut self, ui: &Ui) -> bool {
+        self.grip.dragging(ui, grip_id())
+    }
+
     /// The notes as a panel along the bottom of `ui`, at most `max_h` tall (`fill`: exactly that, when nothing else
     /// in the panel wants the room).
     pub fn show(&mut self, ui: &mut Ui, max_h: f32, fill: bool) {
         let frame = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 3, bottom: 2 });
-        if !self.open {
-            egui::Panel::bottom("notes-closed").resizable(false).exact_size(HEADER_H).frame(frame).show(ui, |ui| self.header(ui));
+        // In a window too low for the editor, the header alone.
+        if !self.open || ui.available_height() < MIN_OPEN_H + crate::files::HEADER_H {
+            self.rect = egui::Panel::bottom("notes-closed").resizable(false).exact_size(HEADER_H).frame(frame).show(ui, |ui| self.header(ui)).response.rect;
             return;
         }
         // Our own resize handle rather than egui's resizable panel: the preferred height stays ours, and a small
         // window only clamps what is shown (the preference is back when there is room again).
         let max_h = max_h.max(MIN_OPEN_H);
-        let grip_id = egui::Id::new("notes-resize");
+        let grip_id = grip_id();
         if !fill {
-            if let Some(h) = crate::files::dragged_height(ui, grip_id, &mut self.grab, MIN_OPEN_H, max_h) {
+            if let Some(h) = self.grip.height(ui, grip_id, MIN_OPEN_H, max_h) {
                 self.height = h;
             }
         }
@@ -194,6 +207,7 @@ impl Notes {
                 self.body(ui);
             }
         });
+        self.rect = r.response.rect;
         if fill {
             return;
         }

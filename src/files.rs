@@ -80,8 +80,11 @@ pub struct Files {
     last_check: Instant,
     pub open: bool,
     height: f32,
-    /// Where on the resize handle the current drag began.
-    grab: f32,
+    grip: Grip,
+    /// The height changed without a drag of our own edge (the notes took room): still to be saved.
+    unsaved: bool,
+    /// Where the section was drawn last (test automation).
+    pub rect: egui::Rect,
     /// The file last opened from here, highlighted.
     selected: Option<PathBuf>,
     /// The folder kept for every tab and split ("lock everywhere"), saved with the section's settings.
@@ -178,19 +181,39 @@ fn read_listing(path: &Path) -> Listing {
     l
 }
 
-/// Height of a bottom section while its top edge `id` is dragged (None: it isn't). Measured from the pointer to the
-/// section's fixed bottom edge, not by adding up movements: past a limit the edge waits for the pointer to come back.
-/// `grab` keeps where on the handle the drag began. Call before the section is laid out.
-pub fn dragged_height(ui: &Ui, id: egui::Id, grab: &mut f32, min: f32, max: f32) -> Option<f32> {
-    let r = ui.ctx().read_response(id)?;
-    if !r.dragged() && !r.drag_stopped() {
-        return None;
+/// The drag of a bottom section's top edge.
+#[derive(Default)]
+pub struct Grip {
+    /// Where on the handle the drag began.
+    grab: f32,
+    /// The pointer moved since then: a mere click must not replace the preferred height with a squeezed one.
+    moved: bool,
+}
+
+impl Grip {
+    /// Whether the edge `id` is being dragged (true on the release frame too). Call before the section is laid out;
+    /// calling it again in the same frame changes nothing.
+    pub fn dragging(&mut self, ui: &Ui, id: egui::Id) -> bool {
+        let Some(r) = ui.ctx().read_response(id).filter(|r| r.dragged() || r.drag_stopped()) else {
+            self.moved = false;
+            return false;
+        };
+        if r.drag_started() {
+            self.grab = ui.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.y - r.rect.center().y);
+        }
+        self.moved |= ui.input(|i| i.pointer.delta().y != 0.0);
+        self.moved
     }
-    if r.drag_started() {
-        *grab = ui.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.y - r.rect.center().y);
+
+    /// The section's height while dragged (None: it isn't). Measured from the pointer to the section's fixed bottom
+    /// edge, not by adding up movements: past a limit the edge waits for the pointer to come back.
+    pub fn height(&mut self, ui: &Ui, id: egui::Id, min: f32, max: f32) -> Option<f32> {
+        if !self.dragging(ui, id) {
+            return None;
+        }
+        let y = ui.ctx().read_response(id)?.interact_pointer_pos()?.y;
+        Some(height_at(ui.available_rect_before_wrap().bottom(), y, self.grab, min, max))
     }
-    let y = r.interact_pointer_pos()?.y;
-    Some(height_at(ui.available_rect_before_wrap().bottom(), y, *grab, min, max))
 }
 
 fn height_at(bottom: f32, pointer: f32, grab: f32, min: f32, max: f32) -> f32 {
@@ -210,7 +233,9 @@ impl Files {
             last_check: Instant::now(),
             open: prefs["open"].as_bool().unwrap_or(true),
             height: prefs["height"].as_f64().map_or(200.0, |h| h as f32).clamp(MIN_OPEN_H, 900.0),
-            grab: 0.0,
+            grip: Grip::default(),
+            unsaved: false,
+            rect: egui::Rect::NOTHING,
             selected: None,
             global: prefs["lock"].as_str().map(String::from),
             lock_shown: LockScope::Off,
@@ -221,6 +246,26 @@ impl Files {
     pub fn save_prefs(&self) {
         let _ = std::fs::create_dir_all(crate::proto::base_dir());
         let _ = std::fs::write(prefs_path(), serde_json::json!({ "open": self.open, "height": self.height, "lock": self.global }).to_string());
+    }
+
+    /// The height the section would like, and the least it can do with.
+    pub fn wanted(&self) -> (f32, f32) {
+        if self.open { (self.height, MIN_OPEN_H) } else { (HEADER_H, HEADER_H) }
+    }
+
+    /// The notes below were dragged over our room: settle for `h`.
+    pub fn make_room(&mut self, h: f32) {
+        let h = h.max(MIN_OPEN_H);
+        if self.open && self.height > h {
+            self.height = h;
+            self.unsaved = true;
+        }
+    }
+
+    pub fn save_if_changed(&mut self) {
+        if std::mem::take(&mut self.unsaved) {
+            self.save_prefs();
+        }
     }
 
     /// The folder the tree shows now.
@@ -317,8 +362,9 @@ impl Files {
     pub fn show(&mut self, ui: &mut Ui, max_h: f32, fill: bool, cd: Result<(), &str>) -> FilesAction {
         let frame = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 3, bottom: 2 });
         let mut action = FilesAction::None;
-        if !self.open {
-            egui::Panel::bottom("files-closed").resizable(false).exact_size(HEADER_H).frame(frame).show(ui, |ui| self.header(ui, &mut action, cd));
+        // In a window too low for a tree, the header alone.
+        if !self.open || ui.available_height() < MIN_OPEN_H {
+            self.rect = egui::Panel::bottom("files-closed").resizable(false).exact_size(HEADER_H).frame(frame).show(ui, |ui| self.header(ui, &mut action, cd)).response.rect;
             if let Some(d) = self.dev_rows.as_mut() {
                 d.clear();
             }
@@ -327,7 +373,7 @@ impl Files {
         let max_h = max_h.max(MIN_OPEN_H);
         let grip_id = egui::Id::new("files-resize");
         if !fill {
-            if let Some(h) = dragged_height(ui, grip_id, &mut self.grab, MIN_OPEN_H, max_h) {
+            if let Some(h) = self.grip.height(ui, grip_id, MIN_OPEN_H, max_h) {
                 self.height = h;
             }
         }
@@ -338,6 +384,7 @@ impl Files {
                 self.body(ui, &mut action, cd);
             }
         });
+        self.rect = r.response.rect;
         if !fill {
             let top = r.response.rect.top();
             let grip = egui::Rect::from_x_y_ranges(r.response.rect.x_range(), top - 3.0..=top + 3.0);
@@ -407,15 +454,16 @@ impl Files {
                     .response
                     .on_hover_text(tip);
                 }
-                let n = ui.add(egui::Label::new(RichText::new(&self.name).weak().size(11.5)).truncate().sense(Sense::click()));
-                let root = self.root.clone();
-                let n = n.on_hover_text(root.display().to_string());
-                folder_menu(&n, &root, action, cd);
                 if let Some(up) = self.root.parent().filter(|_| !self.root.as_os_str().is_empty()) {
                     if ui.small_button("⬆").on_hover_text(format!("Up one folder: {}", up.display())).clicked() {
                         *action = FilesAction::SetRoot(up.to_path_buf());
                     }
                 }
+                // Last: a long name takes all the room that is left.
+                let n = ui.add(egui::Label::new(RichText::new(&self.name).weak().size(11.5)).truncate().sense(Sense::click()));
+                let root = self.root.clone();
+                let n = n.on_hover_text(root.display().to_string());
+                folder_menu(&n, &root, action, cd);
             });
         });
     }

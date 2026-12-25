@@ -148,13 +148,21 @@ release, **↑ Update** appears next to **Agents**. Clicking it installs the new
 
 ## Resource use
 
-| What | Release build |
-|---|---|
-| Installed size | ~18 MB (the app is 8.4 MB; the rest is mostly the uninstaller) |
-| Window, idle | ~95 MB RAM |
-| Window, 20k lines and several panes | ~110 MB RAM |
-| Session daemon | ~20-30 MB RAM |
-| CPU, idle | ~0.2% |
+About 18 MB installed (the app is 8.4 MB; the rest is mostly the uninstaller) and about 0.2% CPU when idle.
+
+Memory in version 0.4.7, on one Windows 11 PC:
+
+| | Fresh, one pane | Busy, 5 panes with full scrollback |
+|---|---|---|
+| Window | ~45 MB | ~85 MB |
+| Background process | ~3 MB | ~33 MB |
+
+This is what Task Manager shows by default: memory only Scuttle is using. Other counts are higher:
+
+- The stats strip shows memory *reserved* for the window and background process together: 69 MB fresh, 157 MB busy.
+- Counting files shared with other apps, such as Windows libraries, the window alone is 99 MB fresh, 139 MB busy.
+
+Your numbers depend on the graphics driver, window size and scrollback.
 
 It renders with OpenGL rather than wgpu (which alone cost ~250 MB), with vsync off and frames paced by the app. The stats strip
 in the agents panel shows live CPU (60 s graph), RAM, Scuttle's own memory and free disk.

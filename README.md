@@ -42,7 +42,7 @@ binary, every release lists the file's SHA-256, and the whole thing builds from 
   is doing, the current tool, time and tool-call counts, laid out as an org chart.
 - **Sessions survive.** A small background daemon owns your shells. Close the window, reopen it, and your tabs, splits,
   scrollback and running Claude sessions are right where you left them.
-- **Light.** About 6 MB on disk and roughly 100 MB of RAM for the window.
+- **Light.** About 18 MB installed and roughly 100 MB of RAM for the window.
 
 ## What it does
 
@@ -74,7 +74,7 @@ binary, every release lists the file's SHA-256, and the whole thing builds from 
   you left off. To really quit, press `Ctrl+Shift+Q` twice.
 - **Updates are one click.** An **↑ Update** button appears next to **Agents** when there is a new version. Your sessions
   normally keep running; if an update has to restart them, your layout and Claude chats come back.
-- **It stays small.** About 6 MB on disk, roughly 100 MB of RAM for the window and 20-30 MB for the background process.
+- **It stays small.** About 18 MB installed, roughly 100 MB of RAM for the window and 20-30 MB for the background process.
 
 More on [sessions](docs/features.md#sessions), [updates](docs/features.md#updates) and
 [resource use](docs/features.md#resource-use).

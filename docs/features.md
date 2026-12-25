@@ -150,7 +150,7 @@ release, **↑ Update** appears next to **Agents**. Clicking it installs the new
 
 | What | Release build |
 |---|---|
-| App on disk | ~6 MB |
+| Installed size | ~18 MB (the app is 8.4 MB; the rest is mostly the uninstaller) |
 | Window, idle | ~95 MB RAM |
 | Window, 20k lines and several panes | ~110 MB RAM |
 | Session daemon | ~20-30 MB RAM |

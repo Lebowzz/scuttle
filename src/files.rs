@@ -154,7 +154,9 @@ fn read_listing(path: &Path) -> Listing {
                 }
                 let name = e.file_name().to_string_lossy().into_owned();
                 // On Windows the entry's metadata comes with the directory read: no extra IO.
-                let (mut dir, mut hidden) = (false, false);
+                let mut dir = false;
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut hidden = false;
                 if let Ok(m) = e.metadata() {
                     dir = m.is_dir();
                     #[cfg(windows)]
@@ -232,8 +234,8 @@ impl Files {
             return;
         }
         self.given = root.to_string();
-        // git reports the root with forward slashes.
-        self.root = PathBuf::from(root.replace('/', "\\"));
+        // git reports the root with forward slashes, also on Windows.
+        self.root = if cfg!(windows) { PathBuf::from(root.replace('/', "\\")) } else { PathBuf::from(root) };
         self.name = root.replace('\\', "/").trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
         self.release();
     }
@@ -495,7 +497,7 @@ impl Files {
                         if ui.button("Open").clicked() {
                             *action = FilesAction::Open(path());
                         }
-                        if ui.button("Show in Explorer").clicked() {
+                        if ui.button(format!("Show in {}", crate::platform::FILE_MANAGER)).clicked() {
                             *action = FilesAction::Explorer(path());
                         }
                         if ui.button("Copy path").clicked() {
@@ -523,7 +525,7 @@ fn folder_menu(resp: &egui::Response, path: &Path, action: &mut FilesAction, cd:
         if b.clicked() {
             *action = FilesAction::Cd(path.to_path_buf());
         }
-        if ui.button("Open in Explorer").clicked() {
+        if ui.button(format!("Open in {}", crate::platform::FILE_MANAGER)).clicked() {
             *action = FilesAction::Explorer(path.to_path_buf());
         }
         if ui.button("Copy path").clicked() {
@@ -533,12 +535,6 @@ fn folder_menu(resp: &egui::Response, path: &Path, action: &mut FilesAction, cd:
             *action = FilesAction::SetRoot(path.to_path_buf());
         }
     });
-}
-
-/// The command that makes a shell change to `dir`: PowerShell's, or cmd's.
-pub fn cd_command(dir: &Path, cmd: bool) -> String {
-    let d = dir.display().to_string();
-    if cmd { format!("cd /d \"{d}\"\r") } else { format!("Set-Location -LiteralPath '{}'\r", d.replace('\'', "''")) }
 }
 
 #[cfg(test)]
@@ -602,11 +598,5 @@ mod tests {
         f.toggle(dir.join("src"));
         assert_eq!(f.listings.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cd_commands_quote_paths() {
-        assert_eq!(cd_command(Path::new("C:\\it's here"), false), "Set-Location -LiteralPath 'C:\\it''s here'\r");
-        assert_eq!(cd_command(Path::new("C:\\a b"), true), "cd /d \"C:\\a b\"\r");
     }
 }

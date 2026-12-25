@@ -46,6 +46,14 @@ fn box_segments(c: char) -> Option<(u8, u8, u8, u8)> {
 /// Returns true if `c` was drawn.
 pub fn draw(p: &Painter, c: char, r: Rect, fg: Color32, bg: Color32) -> bool {
     let u = c as u32;
+    if c == '⎿' && cfg!(not(windows)) {
+        // Claude Code hangs every tool result on this one, and no usual Linux font has it.
+        let t = (r.height() / 14.0).round().max(1.0);
+        let (x, y) = ((r.left() + r.width() * 0.3).round(), (r.top() + r.height() * 0.62).round());
+        p.rect_filled(Rect::from_min_max(pos2(x, r.top()), pos2(x + t, y)), 0.0, fg);
+        p.rect_filled(Rect::from_min_max(pos2(x, y - t), pos2(r.right(), y)), 0.0, fg);
+        return true;
+    }
     if !(0x2500..=0x259F).contains(&u) {
         return false;
     }

@@ -2,7 +2,7 @@
 name = "scuttle"
 version = "0.4.7"
 edition = "2024"
-description = "A fast, tiny Windows terminal for Claude Code: tabs, splits, persistent sessions and a live agents overview"
+description = "A fast, tiny terminal for Claude Code: tabs, splits, persistent sessions and a live agents overview"
 repository = "https://github.com/Lebowzz/scuttle"
 license-file = "LICENSE"
 
@@ -21,6 +21,18 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 portable-pty = "0.9.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Clipboard on Wayland desktops that offer it to every window (others go through XWayland).
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+eframe = { version = "0.38.1", default-features = false, features = ["x11", "wayland"] }
+# egui's own symbol fonts: Linux has no counterpart of Segoe UI Symbol to rely on.
+egui = { version = "0.38.1", default-features = false, features = ["monochrome_emoji_fonts"] }
+# GNOME on Wayland leaves title bars to the programs; and don't require the Wayland libraries on X11 systems.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
 
 [profile.release]
 opt-level = 3

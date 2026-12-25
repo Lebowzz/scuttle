@@ -437,12 +437,10 @@ fn parse_track(s: &str) -> (u32, u32, bool) {
 
 /// Runs git; returns (success, stdout).
 fn git_out(dir: &str, args: &[&str]) -> Option<(bool, String)> {
-    use std::os::windows::process::CommandExt;
-    let out = Command::new("git")
+    let out = crate::platform::hide_console(&mut Command::new("git"))
         .arg("-C")
         .arg(dir)
         .args(args)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -705,7 +703,7 @@ mod tests {
     #[test]
     fn repo_root_without_git() {
         let here = env!("CARGO_MANIFEST_DIR");
-        let root = repo_root(&format!("{here}\\src")).expect("the crate is in a work tree");
+        let root = repo_root(&std::path::Path::new(here).join("src").to_string_lossy()).expect("the crate is in a work tree");
         assert!(std::path::Path::new(&root).join(".git").exists());
         assert!(std::path::Path::new(here).starts_with(&root));
         assert_eq!(repo_root(""), None);

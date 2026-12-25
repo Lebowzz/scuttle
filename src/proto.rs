@@ -80,9 +80,12 @@ pub fn base_dir() -> PathBuf {
     if let Some(h) = std::env::var_os("SCUTTLE_HOME") {
         return PathBuf::from(h);
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("scuttle"))
-        .unwrap_or_else(|| std::env::temp_dir().join("scuttle"))
+    crate::platform::state_dir()
+}
+
+/// Make sure `base_dir` exists and, unless `SCUTTLE_HOME` chose it, that other users can't look into it.
+pub fn create_base_dir() -> io::Result<()> {
+    crate::platform::create_state_dir(&base_dir(), std::env::var_os("SCUTTLE_HOME").is_none())
 }
 
 pub fn daemon_json() -> PathBuf {

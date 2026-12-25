@@ -21,9 +21,19 @@ use crate::keys::{self, Action as KeyAction, Chord, Keys};
 use crate::layout::{self, Dir, Node, PaneId};
 use crate::mascot::{self, state_color, state_label};
 use crate::notes::{self, Notes};
+use crate::platform::{self, icon};
 use crate::terminal::Pane;
 use crate::update;
 use crate::view;
+
+#[derive(Clone, Copy)]
+struct HeldPointer {
+    window: egui::ViewportId,
+    /// In that window, and on the whole desktop where windows know their place.
+    pos: egui::Pos2,
+    global: Option<egui::Pos2>,
+    down: bool,
+}
 
 struct Tab {
     name: String,
@@ -218,6 +228,8 @@ pub struct App {
     /// The pane being dragged to a new place (in its tab, another tab or another window), and where it would
     /// land if let go now (found afresh every frame by whichever window the cursor is over).
     pane_drag: Option<PaneId>,
+    /// The mouse as egui last reported it with a button down, for systems that can't be asked for it.
+    held_ptr: std::cell::Cell<Option<HeldPointer>>,
     drop_to: Option<DropTo>,
     /// Tab windows to return to the main window (their "Back" button or close box), applied after drawing.
     win_back: Vec<u64>,
@@ -347,6 +359,7 @@ impl App {
             pane_move: None,
             pane_op: None,
             pane_drag: None,
+            held_ptr: Default::default(),
             drop_to: None,
             win_back: Vec::new(),
             dev_win: 0,
@@ -363,7 +376,7 @@ impl App {
         app
     }
 
-    /// Ask the daemon for a shell pane. `cmd` is a PowerShell command run after init (shell stays open after it).
+    /// Ask the daemon for a shell pane. `cmd` is a shell command run after init (shell stays open after it).
     fn spawn_pane(&mut self, cmd: Option<&str>, claude: bool, label: Option<String>) -> Option<PaneId> {
         let client = self.client.clone()?;
         match client.spawn(cmd, claude, label.as_deref(), 100, 30) {
@@ -506,7 +519,12 @@ impl App {
             first.get_or_insert(new);
         }
         if let Some(pane) = first {
-            let text = format!("Windows closed {n} shell{} (a PowerShell update does this). Reopened, with Claude conversations resumed.", if n == 1 { "" } else { "s" });
+            let s = if n == 1 { "" } else { "s" };
+            let text = if cfg!(windows) {
+                format!("Windows closed {n} shell{s} (a PowerShell update does this). Reopened, with Claude conversations resumed.")
+            } else {
+                format!("{n} shell{s} ended unexpectedly. Reopened, with Claude conversations resumed.")
+            };
             self.notices.push_back(Notice { attention: false, at: Instant::now(), pane, text, doc: false });
         }
     }
@@ -921,7 +939,7 @@ impl App {
                     if dev {
                         dev_log(&format!("file {}", path.display()));
                     } else {
-                        docview::open_external(&path);
+                        platform::open_external(&path);
                     }
                 } else {
                     dev_log(&format!("missing {}", path.display()));
@@ -1025,7 +1043,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("📄 Documents from this chat").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button(icon::CLOSE).clicked() {
                                 close = true;
                             }
                             if any_unseen && ui.small_button("mark all seen").clicked() {
@@ -1058,7 +1076,7 @@ impl App {
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if row.exists {
-                                        if ui.small_button("⧉").on_hover_text("Pop out into its own window").clicked() {
+                                        if ui.small_button(icon::WINDOW).on_hover_text("Pop out into its own window").clicked() {
                                             pick = Some((i, true));
                                         }
                                         if ui.small_button("open").on_hover_text("Open beside this pane").clicked() {
@@ -1434,7 +1452,7 @@ impl App {
                 let _ = writeln!(f, "keys {}", path.display());
             }
         } else {
-            docview::open_external(&path);
+            platform::open_external(&path);
         }
     }
 
@@ -1948,7 +1966,7 @@ impl App {
                 tab_segments(&leaves, |id| self.strip_seg(id), &mut segs);
                 let strip = strip_visible(&segs);
                 let zoom = tab.zoom.filter(|z| leaves.contains(z));
-                let mut label = RichText::new(format!("{}{}", self.tab_label(tab), if zoom.is_some() { " ⤢" } else { "" }));
+                let mut label = RichText::new(format!("{}{}{}", self.tab_label(tab), if zoom.is_some() { " " } else { "" }, if zoom.is_some() { icon::ZOOMED } else { "" }));
                 // The strip shows every pane's state; the name itself only lights up when one needs you.
                 if needs_you(&segs) {
                     label = label.color(state_color(AgentState::Waiting));
@@ -1980,7 +1998,7 @@ impl App {
                         rename = Some((i, None));
                     }
                     ui.separator();
-                    if ui.button("⧉ Move to new window").on_hover_text("The tab gets its own window; its sessions keep running.").clicked() {
+                    if ui.button(format!("{} Move to new window", icon::WINDOW)).on_hover_text("The tab gets its own window; its sessions keep running.").clicked() {
                         to_window = Some(i);
                     }
                 });
@@ -2056,6 +2074,8 @@ impl App {
                     ("↻ Restart to update".to_string(), format!("Scuttle {} is already installed. Restart the window to use it; every session keeps running.", r.version))
                 } else if installed {
                     ("↻ Restart to update".to_string(), format!("Scuttle {} is already installed. Restarting the window restarts the sessions; Claude conversations are resumed.", r.version))
+                } else if cfg!(not(windows)) {
+                    ("↑ New version".to_string(), format!("Scuttle {} is available. Click to open its download page.", r.version))
                 } else if r.restart {
                     ("↑ Update".to_string(), format!("Scuttle {} is available. Updating restarts the sessions; Claude conversations are resumed.", r.version))
                 } else {
@@ -2089,6 +2109,11 @@ impl App {
 
     fn request_update(&mut self) {
         let update::Status::Available(r) = self.updater.status() else { return };
+        #[cfg(not(windows))]
+        if let update::Source::Page(url) = &r.source {
+            platform::open_external(std::path::Path::new(url));
+            return;
+        }
         if r.restart && self.claude_busy() {
             self.update_prompt = true;
         } else {
@@ -2463,7 +2488,7 @@ impl App {
             // Without the agent cards the graph simply takes the room.
             self.git_panel(ui);
         } else if sec.git && !sec.agents && !self.git.state.dir.is_empty() && self.git.state.dir == dir {
-            ui.label(RichText::new("⎇  not a git repository").weak().size(12.0));
+            ui.label(RichText::new(format!("{}  not a git repository", icon::BRANCH)).weak().size(12.0));
         }
         if let Some(id) = jump {
             self.focus_pane(id);
@@ -2639,18 +2664,14 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The focused pane, if "cd here" can go to it: a plain PowerShell / cmd prompt (true for cmd). Else why not.
+    /// The focused pane, if "cd here" can go to it: a plain shell prompt (true for cmd). Else why not.
     fn cd_target(&self) -> Result<(PaneId, bool), &'static str> {
         let id = self.tabs.get(self.active).map(|t| t.focused).ok_or("No pane is focused")?;
         let p = self.panes.get(&id).ok_or("The focused pane isn't a shell")?;
         if p.claude != ClaudeState::None {
             return Err("The focused pane is running Claude");
         }
-        match shell_name(&p.title(), "").to_ascii_lowercase().as_str() {
-            "pwsh" | "powershell" | "" => Ok((id, false)),
-            "cmd" => Ok((id, true)),
-            _ => Err("The focused pane is running a program"),
-        }
+        platform::shell::at_prompt(&self.integ.dir, id, &shell_name(&p.title(), "")).map(|cmd| (id, cmd)).ok_or("The focused pane is running a program")
     }
 
     fn files_action(&mut self, action: FilesAction) {
@@ -2668,20 +2689,11 @@ impl App {
             }
             FilesAction::Cd(p) => {
                 if let Some((pane, cmd)) = self.cd_target().ok().and_then(|(id, cmd)| self.panes.get(&id).map(|p| (p, cmd))) {
-                    pane.write(files::cd_command(&p, cmd).as_bytes());
+                    pane.write(platform::shell::cd_line(&p, cmd).as_bytes());
                 }
             }
             FilesAction::Explorer(p) if self.dev => dev_log(format!("explorer {}", p.display())),
-            FilesAction::Explorer(p) => {
-                use std::os::windows::process::CommandExt;
-                let mut c = std::process::Command::new("explorer");
-                if p.is_dir() {
-                    c.arg(&p);
-                } else {
-                    c.raw_arg(format!("/select,\"{}\"", p.display()));
-                }
-                let _ = c.spawn();
-            }
+            FilesAction::Explorer(p) => platform::reveal(&p),
             // Test runs never touch the user's clipboard.
             FilesAction::CopyPath(s) if self.dev => {
                 let _ = std::fs::write(crate::proto::base_dir().join("dev-copied.txt"), s);
@@ -2789,7 +2801,7 @@ impl App {
         let repo = st.root.as_deref().and_then(|r| r.rsplit(['/', '\\']).next()).unwrap_or("");
         let cur_color = if st.detached { gitview::DETACHED } else { st.branches.first().filter(|b| b.current).map_or(gitview::ANON, |b| b.color) };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⎇").size(15.0).color(Color32::from_gray(170)));
+            ui.label(RichText::new(icon::BRANCH).size(15.0).color(Color32::from_gray(170)));
             if st.detached {
                 ui.label(RichText::new(format!("detached at {}", st.head)).strong().size(13.5).color(Self::lane_color(cur_color)));
             } else {
@@ -3077,7 +3089,7 @@ impl App {
         let cb = Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + 14.0), vec2(20.0, 20.0));
         let cr = ui.interact(cb, egui::Id::new(("feedclose", feed.agent_id.clone(), feed.parent)), Sense::click());
         let cc = if cr.hovered() { Color32::WHITE } else { Color32::from_gray(120) };
-        p.text(cb.center(), egui::Align2::CENTER_CENTER, "✕", FontId::proportional(12.0), cc);
+        p.text(cb.center(), egui::Align2::CENTER_CENTER, icon::CLOSE, FontId::proportional(12.0), cc);
 
         // Log: oldest at the top, newest at the bottom; drop the oldest lines if they don't fit.
         let font = FontId::monospace(12.5);
@@ -3275,6 +3287,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.track_pointer(ui);
         self.fix_active();
         self.drop_to = None;
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
@@ -3399,9 +3412,9 @@ impl App {
             // Ctrl+Alt + drag anywhere in a pane moves it (as does dragging its name tag).
             // With one pane the tab bar or another window can still take it.
             let movable = multi || n_tabs > 1;
-            // Ctrl+Alt is read from Windows itself: on keyboards with AltGr, winit reports Ctrl+Alt as AltGr and
+            // Ctrl+Alt is read from Windows itself there: on keyboards with AltGr, winit reports Ctrl+Alt as AltGr and
             // drops the Ctrl. Test windows (synthetic input) use egui's modifiers.
-            let ctrl_alt = if self.dev { ui.input(|i| i.modifiers.ctrl && i.modifiers.alt) } else { os_ctrl_alt_down() };
+            let ctrl_alt = platform::ctrl_alt_down().filter(|_| !self.dev).unwrap_or_else(|| ui.input(|i| i.modifiers.ctrl && i.modifiers.alt));
             let ca_press = movable && ctrl_alt && ui.input(|i| i.pointer.primary_pressed());
             let press_at = ui.input(|i| i.pointer.press_origin());
             if ca_press && self.pane_drag.is_none() {
@@ -3571,16 +3584,24 @@ impl App {
     }
 
     /// Where the cursor is in this window's coordinates while a pane is dragged. The drag may have started in
-    /// another window (which holds the mouse), so this asks Windows for the cursor rather than egui. Test windows
+    /// another window (which holds the mouse), so this asks Windows for the cursor rather than egui; elsewhere
+    /// it goes by what the window holding the mouse saw (`track_pointer`). Test windows
     /// use egui's (synthetic) pointer and so stay within one window.
     fn drag_cursor(&self, ui: &Ui) -> Option<egui::Pos2> {
         if self.dev {
             return ui.input(|i| i.pointer.hover_pos());
         }
-        let (px, py) = os_cursor()?;
-        let ppp = ui.ctx().pixels_per_point();
-        let inner = ui.input(|i| i.viewport().inner_rect)?;
-        let p = pos2(px as f32 / ppp - inner.min.x, py as f32 / ppp - inner.min.y);
+        let inner = ui.input(|i| i.viewport().inner_rect);
+        let (p, inner) = match (platform::cursor(), self.held_ptr.get()) {
+            (Some((px, py)), _) => {
+                let ppp = ui.ctx().pixels_per_point();
+                (pos2(px as f32 / ppp, py as f32 / ppp) - inner?.min.to_vec2(), inner?)
+            }
+            (None, Some(h)) if h.window == ui.ctx().viewport_id() => (h.pos, ui.ctx().content_rect()),
+            // Wayland doesn't say where windows are: there a drag stays within its window.
+            (None, Some(h)) => (h.global? - inner?.min.to_vec2(), inner?),
+            (None, None) => return None,
+        };
         (p.x >= 0.0 && p.y >= 0.0 && p.x < inner.width() && p.y < inner.height()).then_some(p)
     }
 
@@ -3589,7 +3610,24 @@ impl App {
         if self.dev {
             return self.ctx.input(|i| !i.pointer.any_down());
         }
-        !os_left_button_down()
+        match platform::left_button_down() {
+            Some(down) => !down,
+            None => self.held_ptr.get().is_none_or(|h| !h.down),
+        }
+    }
+
+    /// Note the mouse if this window holds it (a window keeps getting its movements while a button is down, also
+    /// outside its edges). Called by every window that takes panes, before anything is drawn.
+    fn track_pointer(&self, ui: &Ui) {
+        let window = ui.ctx().viewport_id();
+        let (down, pos, inner) = ui.input(|i| (i.pointer.any_down(), i.pointer.latest_pos(), i.viewport().inner_rect));
+        if down {
+            if let Some(pos) = pos {
+                self.held_ptr.set(Some(HeldPointer { window, pos, global: inner.map(|r| r.min + pos.to_vec2()), down }));
+            }
+        } else if let Some(h) = self.held_ptr.get().filter(|h| h.down && h.window == window) {
+            self.held_ptr.set(Some(HeldPointer { down, ..h })); // the place it was let go at still counts
+        }
     }
 
     /// Let a dragged pane go where `drop_to` said.
@@ -3633,7 +3671,7 @@ impl App {
             if ui.add(egui::Button::new("Move to new tab").shortcut_text(key(KeyAction::PaneToTab))).on_hover_text("Its own tab; the session keeps running").clicked() {
                 choice = Some(PaneMove::NewTab);
             }
-            if ui.add(egui::Button::new("⧉ Move to new window").shortcut_text(key(KeyAction::PaneToWindow))).on_hover_text("Its own window; the session keeps running").clicked() {
+            if ui.add(egui::Button::new(format!("{} Move to new window", icon::WINDOW)).shortcut_text(key(KeyAction::PaneToWindow))).on_hover_text("Its own window; the session keeps running").clicked() {
                 choice = Some(PaneMove::NewWindow);
             }
             let here = self.tab_of(id);
@@ -3687,7 +3725,7 @@ impl App {
             return;
         }
         let (mut show, mut back) = (None, None);
-        ui.menu_button(format!("⧉ {n}"), |ui| {
+        ui.menu_button(format!("{} {n}", icon::WINDOW), |ui| {
             for (i, t) in self.tabs.iter().enumerate().filter(|(_, t)| t.win != 0) {
                 ui.horizontal(|ui| {
                     if ui.button(self.tab_label(t)).on_hover_text("Bring its window forward").clicked() {
@@ -3722,7 +3760,7 @@ impl App {
             let Some(ti) = self.win_tab(w) else { continue };
             if !self.win_spawn.contains_key(&w) {
                 // Where it was last time, unless that spot is off every monitor now.
-                let r = self.tabs[ti].win_rect.filter(|r| crate::winstate::on_screen([r[0], r[1]]));
+                let r = self.tabs[ti].win_rect.filter(|r| platform::on_screen([r[0], r[1]]));
                 self.win_spawn.insert(w, r);
             }
             let spawn = self.win_spawn[&w];
@@ -3752,6 +3790,7 @@ impl App {
                 }
             }
         }
+        self.track_pointer(ui);
         // Closing the window never ends its sessions: the tab goes back to the main window.
         if ui.input(|i| i.viewport().close_requested()) {
             self.win_back.push(w);
@@ -3811,46 +3850,6 @@ impl App {
     }
 }
 
-/// The mouse cursor on screen, in physical pixels.
-fn os_cursor() -> Option<(i32, i32)> {
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetCursorPos(p: *mut Point) -> i32;
-    }
-    let mut p = Point { x: 0, y: 0 };
-    // SAFETY: writes one POINT we own.
-    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
-}
-
-/// Whether Ctrl and Alt are both held (the physical keys, whatever the keyboard layout makes of them).
-fn os_ctrl_alt_down() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vk: i32) -> i16;
-    }
-    // SAFETY: plain queries. VK_CONTROL, VK_MENU; the high bit means "down now".
-    let down = |vk| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
-    down(0x11) && down(0x12)
-}
-
-/// Whether the primary mouse button is held, wherever the cursor is.
-fn os_left_button_down() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vk: i32) -> i16;
-        fn GetSystemMetrics(index: i32) -> i32;
-    }
-    // SAFETY: plain queries. GetAsyncKeyState reads physical buttons: with them swapped (SM_SWAPBUTTON) the
-    // primary one is VK_RBUTTON. The high bit means "down now".
-    let vk = if unsafe { GetSystemMetrics(23) } != 0 { 0x02 } else { 0x01 };
-    (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
-}
-
 /// Ctrl+Alt held: every pane gets an outline and a "drag to move" label (drawn only while the keys are down).
 fn move_hints(ui: &Ui, rects: &[(PaneId, Rect)]) {
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("pane-move-hint")));
@@ -3860,7 +3859,7 @@ fn move_hints(ui: &Ui, rects: &[(PaneId, Rect)]) {
         painter.rect_filled(r, 6.0, accent.gamma_multiply(0.10));
         painter.rect_stroke(r, 6.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
         let font = egui::FontId::proportional(14.0);
-        let galley = painter.layout_no_wrap("✥  drag to move".to_string(), font, Color32::WHITE);
+        let galley = painter.layout_no_wrap(format!("{}  drag to move", icon::MOVE), font, Color32::WHITE);
         let pill = Rect::from_center_size(r.center(), galley.size() + vec2(24.0, 12.0));
         painter.rect_filled(pill, 12.0, Color32::from_rgba_unmultiplied(30, 34, 48, 230));
         painter.rect_stroke(pill, 12.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
@@ -3943,8 +3942,6 @@ fn paint_strip(p: &egui::Painter, bar: Rect, segs: &[(PaneId, Seg)], zoom: Optio
     }
 }
 
-/// Native Windows fonts when available: Segoe UI for the UI, Consolas for terminal text,
-/// Segoe UI Symbol as a glyph fallback (egui's bundled fonts lack many symbols).
 /// The "📄 N" chip that opens a chat's document picker; highlighted while some of them were never opened.
 fn doc_chip(ui: &Ui, at: egui::Pos2, align: egui::Align2, n: usize, unseen: usize, long: bool, pane: PaneId) -> egui::Response {
     let accent = Color32::from_rgb(120, 165, 245);
@@ -4017,24 +4014,28 @@ fn fmt_ago(d: Duration) -> String {
 /// The folder of `path`, short: relative to the chat's project folder when inside it ("proj\docs"),
 /// else its last two parts ("…\Desktop\notes").
 fn short_folder(path: &std::path::Path, cwd: &str) -> String {
+    const SEP: char = std::path::MAIN_SEPARATOR;
     let Some(dir) = path.parent() else { return String::new() };
-    let d = dir.to_string_lossy().replace('/', "\\");
-    let c = cwd.replace('/', "\\");
-    let c = c.trim_end_matches('\\');
-    let base = |p: &str| p.rsplit('\\').next().unwrap_or("").to_string();
+    // Windows takes either separator and ignores case.
+    let native = |s: &str| if cfg!(windows) { s.replace('/', "\\") } else { s.to_string() };
+    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let d = native(&dir.to_string_lossy());
+    let c = native(cwd);
+    let c = c.trim_end_matches(SEP);
+    let base = |p: &str| p.rsplit(SEP).next().unwrap_or("").to_string();
     if !c.is_empty() {
-        if let Some(head) = d.get(..c.len()).filter(|h| h.eq_ignore_ascii_case(c)) {
+        if let Some(head) = d.get(..c.len()).filter(|h| same(h, c)) {
             let rest = &d[head.len()..];
             if rest.is_empty() {
                 return base(c);
             }
-            if let Some(rest) = rest.strip_prefix('\\') {
-                return format!("{}\\{rest}", base(c));
+            if let Some(rest) = rest.strip_prefix(SEP) {
+                return format!("{}{SEP}{rest}", base(c));
             }
         }
     }
-    let parts: Vec<&str> = d.trim_end_matches('\\').split('\\').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 { d.clone() } else { format!("…\\{}", parts[parts.len() - 2..].join("\\")) }
+    let parts: Vec<&str> = d.split(SEP).filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 { d.clone() } else { format!("…{SEP}{}", parts[parts.len() - 2..].join(std::path::MAIN_SEPARATOR_STR)) }
 }
 
 fn shared(d: Doc) -> Arc<Mutex<Doc>> {
@@ -4072,32 +4073,7 @@ fn saved_window(t: &Value) -> (u64, Option<[f32; 4]>) {
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let load = |fonts: &mut egui::FontDefinitions, name: &str, file: &str| -> bool {
-        match std::fs::read(format!("C:/Windows/Fonts/{file}")) {
-            Ok(bytes) => {
-                fonts.font_data.insert(name.to_string(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-                true
-            }
-            Err(_) => false,
-        }
-    };
-    let ui_font = load(&mut fonts, "segoeui", "segoeui.ttf");
-    let mono = load(&mut fonts, "consolas", "consola.ttf");
-    let sym = load(&mut fonts, "segoesym", "seguisym.ttf");
-    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-    if ui_font {
-        prop.insert(0, "segoeui".into());
-    }
-    if sym {
-        prop.push("segoesym".into());
-    }
-    let monof = fonts.families.entry(egui::FontFamily::Monospace).or_default();
-    if mono {
-        monof.insert(0, "consolas".into());
-    }
-    if sym {
-        monof.push("segoesym".into());
-    }
+    platform::load_fonts(&mut fonts);
     ctx.set_fonts(fonts);
 }
 
@@ -4111,10 +4087,9 @@ fn layout_path() -> std::path::PathBuf {
     crate::proto::base_dir().join("layout.json")
 }
 
-/// The PowerShell command (and whether it is Claude) that brings back a pane saved by `pane_meta`.
+/// The shell command (and whether it is Claude) that brings back a pane saved by `pane_meta`.
 fn respawn_cmd(meta: &Value) -> (Option<String>, bool) {
-    let cd = |dir: &str| format!("Set-Location -LiteralPath '{}'", dir.replace('\'', "''"));
-    let dir = meta["claude_cwd"].as_str().or(meta["cwd"].as_str()).map(cd);
+    let dir = meta["claude_cwd"].as_str().or(meta["cwd"].as_str()).map(platform::shell::cd);
     match meta["claude_session"].as_str() {
         Some(sid) => (Some(format!("{}claude --resume {sid}", dir.map(|d| d + "; ").unwrap_or_default())), true),
         None => (dir, false),
@@ -4163,13 +4138,26 @@ mod tests {
     #[test]
     fn panes_come_back_where_they_were() {
         let m = serde_json::json!({ "cwd": "C:\\it's", "claude_session": null, "claude_cwd": null });
-        assert_eq!(respawn_cmd(&m), (Some("Set-Location -LiteralPath 'C:\\it''s'".into()), false));
+        assert_eq!(respawn_cmd(&m), (Some(platform::shell::cd("C:\\it's")), false));
         let m = serde_json::json!({ "cwd": "C:\\a", "claude_session": "abc", "claude_cwd": "C:\\b" });
-        assert_eq!(respawn_cmd(&m), (Some("Set-Location -LiteralPath 'C:\\b'; claude --resume abc".into()), true));
+        assert_eq!(respawn_cmd(&m), (Some(format!("{}; claude --resume abc", platform::shell::cd("C:\\b"))), true));
         assert_eq!(respawn_cmd(&Value::Null), (None, false));
     }
 
     #[test]
+    #[cfg(unix)]
+    fn folders_are_shown_short() {
+        let p = std::path::Path::new;
+        assert_eq!(short_folder(p("/work/proj/docs/plan.md"), "/work/proj"), "proj/docs");
+        assert_eq!(short_folder(p("/work/proj/plan.md"), "/work/proj/"), "proj");
+        assert_eq!(short_folder(p("/work/projector/x.md"), "/work/proj"), "/work/projector");
+        assert_eq!(short_folder(p("/home/me/Desktop/notes/a.md"), ""), "…/Desktop/notes");
+        assert_eq!(short_folder(p("/WORK/proj/plan.md"), "/work/proj"), "/WORK/proj");
+        assert_eq!(short_folder(p("/a/b.md"), ""), "/a");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn folders_are_shown_short() {
         let p = std::path::Path::new;
         assert_eq!(short_folder(p("C:\\work\\proj\\docs\\plan.md"), "C:\\work\\proj"), "proj\\docs");

@@ -248,8 +248,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The tests' Windows paths, as they would be on this system ("C:\\proj\\a.md" -> "/proj/a.md").
+    fn native(p: &str) -> String {
+        if cfg!(windows) { p.to_string() } else { p.replace('\\', "/").trim_start_matches("C:").trim_start_matches("D:").to_string() }
+    }
+
     fn sess() -> Session {
-        Session::new("s", "C:\\proj")
+        Session::new("s", &native("C:\\proj"))
     }
 
     fn ev(name: &str, extra: Value) -> Value {
@@ -368,7 +373,7 @@ mod tests {
         assert!(tool_detail("Unknown", &json!({})).is_none());
     }
     fn wrote(tool: &str, path: &str, extra: Value) -> Value {
-        let mut v = ev("PostToolUse", json!({"tool_name": tool, "tool_input": {"file_path": path}}));
+        let mut v = ev("PostToolUse", json!({"tool_name": tool, "tool_input": {"file_path": native(path)}}));
         for (k, val) in extra.as_object().unwrap() {
             v[k] = val.clone();
         }
@@ -401,11 +406,11 @@ mod tests {
 
     #[test]
     fn only_claudes_own_memory_is_left_out() {
-        let p = std::path::Path::new;
-        assert!(is_claude_bookkeeping(p("C:\\Users\\me\\.claude\\projects\\x\\memory\\notes.md")));
-        assert!(!is_claude_bookkeeping(p("C:\\Users\\me\\.claude\\plans\\plan.md")));
-        assert!(!is_claude_bookkeeping(p("C:\\proj\\.claude\\agents\\reviewer.md")));
-        assert!(!is_claude_bookkeeping(p("C:\\proj\\projects\\readme.md")));
+        let p = |s: &str| std::path::PathBuf::from(native(s));
+        assert!(is_claude_bookkeeping(&p("C:\\Users\\me\\.claude\\projects\\x\\memory\\notes.md")));
+        assert!(!is_claude_bookkeeping(&p("C:\\Users\\me\\.claude\\plans\\plan.md")));
+        assert!(!is_claude_bookkeeping(&p("C:\\proj\\.claude\\agents\\reviewer.md")));
+        assert!(!is_claude_bookkeeping(&p("C:\\proj\\projects\\readme.md")));
     }
 
     #[test]
@@ -416,7 +421,7 @@ mod tests {
         apply(&mut s, &wrote("Write", "C:\\proj\\b.md", json!({})));
         s.mark_docs_seen();
         // Same file, other spelling (case, slashes): one entry, back on top and unseen again.
-        let acts = apply(&mut s, &wrote("Edit", "c:/PROJ/a.md", json!({})));
+        let acts = apply(&mut s, &wrote("Edit", if cfg!(windows) { "c:/PROJ/a.md" } else { "/proj/a.md" }, json!({})));
         assert!(matches!(acts.as_slice(), [Action::DocWritten { new: false, .. }]));
         assert_eq!(s.docs.len(), 2);
         assert_eq!(doc_names(&s), ["a.md", "b.md"]);
@@ -438,9 +443,9 @@ mod tests {
     fn relative_doc_paths_resolve_against_the_working_directory() {
         let mut s = sess();
         apply(&mut s, &wrote("Write", "docs/plan.md", json!({})));
-        apply(&mut s, &wrote("Write", "out.html", json!({"cwd": "D:\\other"})));
-        assert_eq!(s.docs[1].path, std::path::Path::new("C:\\proj").join("docs\\plan.md"));
-        assert_eq!(s.docs[0].path, std::path::Path::new("D:\\other").join("out.html"));
+        apply(&mut s, &wrote("Write", "out.html", json!({"cwd": native("D:\\other")})));
+        assert_eq!(s.docs[1].path, std::path::PathBuf::from(native("C:\\proj\\docs\\plan.md")));
+        assert_eq!(s.docs[0].path, std::path::PathBuf::from(native("D:\\other\\out.html")));
     }
 
     #[test]
@@ -478,7 +483,7 @@ mod tests {
         // Live events after the replay highlight again.
         apply(&mut s, &wrote("Edit", "C:\\proj\\b.html", json!({})));
         assert_eq!(s.docs_unseen(), 1);
-        s.mark_doc_seen(std::path::Path::new("C:/proj/B.html"));
+        s.mark_doc_seen(std::path::Path::new(if cfg!(windows) { "C:/proj/B.html" } else { "/proj/b.html" }));
         assert_eq!(s.docs_unseen(), 0);
     }
 }

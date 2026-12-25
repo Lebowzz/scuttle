@@ -4,6 +4,7 @@
 //! A doc lives either in a tab's layout like any pane, or detached in its own native window. It reloads
 //! itself when the file changes on disk, so a file Claude keeps editing stays current.
 
+use crate::platform::icon;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -191,18 +192,18 @@ impl Doc {
                     ui.label(RichText::new(title).strong().color(Color32::from_gray(230))).on_hover_text(full);
                 },
                 |ui| {
-                    if ui.small_button("✕").on_hover_text("Close").clicked() {
+                    if ui.small_button(icon::CLOSE).on_hover_text("Close").clicked() {
                         action = DocAction::Close;
                     }
                     if self.detached {
                         if ui.small_button("⇲ Dock").on_hover_text("Put back into the terminal window").clicked() {
                             action = DocAction::Dock;
                         }
-                    } else if ui.small_button("⧉").on_hover_text("Open in its own window").clicked() {
+                    } else if ui.small_button(icon::WINDOW).on_hover_text("Open in its own window").clicked() {
                         action = DocAction::Detach;
                     }
                     if ui.small_button("↗").on_hover_text(if html { "Open in browser" } else { "Open with the default app" }).clicked() {
-                        open_external(path);
+                        crate::platform::open_external(path);
                     }
                     if ui.small_button("⟳").on_hover_text("Reload").clicked() {
                         reload = true;
@@ -230,12 +231,12 @@ impl Doc {
             } else if html && self.source == Source::Embedded {
                 ui.horizontal_wrapped(|ui| {
                     let what = match &self.fetched {
-                        Some((p, _)) => format!("ⓘ This page renders {} with JavaScript, which the preview can't run; showing that file.", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
-                        None => "ⓘ This page renders its content with JavaScript, which the preview can't run; showing the source embedded in it.".into(),
+                        Some((p, _)) => format!("{} This page renders {} with JavaScript, which the preview can't run; showing that file.", icon::INFO, p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+                        None => format!("{} This page renders its content with JavaScript, which the preview can't run; showing the source embedded in it.", icon::INFO),
                     };
                     ui.label(RichText::new(what).small().weak());
                     if ui.small_button("Open in browser ↗").on_hover_text("See the page as its scripts render it").clicked() {
-                        open_external(path);
+                        crate::platform::open_external(path);
                     }
                 });
                 ui.add_space(2.0);
@@ -253,7 +254,7 @@ impl Doc {
                     };
                     if ui.small_button("Open with diagrams drawn ↗").on_hover_text(hover).clicked() {
                         if own_page {
-                            open_external(path);
+                            crate::platform::open_external(path);
                         } else {
                             self.browser_error = self.open_rendered().err().map(|e| format!("could not write the preview page: {e}"));
                         }
@@ -297,7 +298,7 @@ impl Doc {
         let file = dir.join(format!("{stem}-{tag:08x}.html"));
         let base = self.path.parent().unwrap_or(Path::new("."));
         std::fs::write(&file, rendered_html(&self.text, &self.title(), base))?;
-        open_external(&file);
+        crate::platform::open_external(&file);
         Ok(())
     }
 
@@ -323,7 +324,7 @@ impl Doc {
             if is_doc(&p) && p.is_file() {
                 self.navigate(p);
             } else {
-                open_external(&p);
+                crate::platform::open_external(&p);
             }
         }
     }
@@ -361,7 +362,7 @@ fn scripted_note(ui: &mut Ui, path: &Path, has_text: bool) {
         ui.add_space(8.0);
         let button = egui::Button::new(RichText::new("🌐  Open in browser").strong().size(14.0)).fill(Color32::from_rgb(0x3a, 0x55, 0x9a)).min_size(egui::vec2(160.0, 30.0));
         if ui.add(button).on_hover_text(path.display().to_string()).clicked() {
-            open_external(path);
+            crate::platform::open_external(path);
         }
     });
     if has_text {
@@ -392,7 +393,7 @@ fn escape_html(s: &str) -> String {
 /// `file:///` URL of a folder, for the page's <base> so relative links and images keep working.
 fn dir_url(dir: &Path) -> String {
     let mut u = String::from("file:///");
-    for c in dir.to_string_lossy().chars() {
+    for c in dir.to_string_lossy().trim_start_matches('/').chars() {
         match c {
             '\\' => u.push('/'),
             ' ' => u.push_str("%20"),
@@ -486,11 +487,6 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Hand a file to its default Windows app (the browser for HTML). Explorer is a GUI app: no console flash.
-pub fn open_external(path: &Path) {
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 #[cfg(test)]

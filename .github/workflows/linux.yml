@@ -1,0 +1,21 @@
+# Tests the Linux version and builds its download (kept as an artifact of the run; nothing is published).
+name: Linux
+on:
+  push:
+    branches: [master, sit, "feature/**"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-22.04 # the oldest glibc on offer, so the program runs on more distributions
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh fish
+      - run: cargo test --locked
+      - run: sh tools/linux/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scuttle-linux-x86_64
+          path: dist/scuttle-linux-x86_64.tar.gz*

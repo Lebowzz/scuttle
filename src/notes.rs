@@ -55,9 +55,9 @@ fn prefs_path() -> PathBuf {
     dir().join("panel.json")
 }
 
-/// Case-insensitive, separator-agnostic form of a Windows path, so `C:\Repo` and `c:/repo/` share notes.
+/// On Windows the case-insensitive, separator-agnostic form of a path, so `C:\Repo` and `c:/repo/` share notes.
 fn normalize(p: &str) -> String {
-    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+    if cfg!(windows) { p.replace('\\', "/").trim_end_matches('/').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
 
 /// `<readable last component>-<16 hex digit FNV-1a hash of the normalised path>.md`
@@ -573,6 +573,17 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn file_names_are_stable_and_safe() {
+        let a = file_name(&normalize("/home/me/My Repo/"));
+        assert_eq!(a, file_name(&normalize("/home/me/My Repo")));
+        assert!(a.starts_with("My_Repo-") && a.ends_with(".md"));
+        assert_ne!(a, file_name(&normalize("/home/me/my repo")), "case tells folders apart");
+        assert!(file_name(&normalize("/")).starts_with("root-"));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn file_names_are_stable_and_safe() {
         let a = file_name(&normalize("C:\\Users\\me\\My Repo\\"));
         assert_eq!(a, file_name(&normalize("c:/users/me/my repo")));

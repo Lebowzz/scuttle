@@ -281,7 +281,7 @@ fn paint_copied(ui: &Ui, pane: &Pane, rect: Rect, sel_end: Option<Pos2>) {
     };
     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(next));
 
-    let g = ui.painter().layout_no_wrap("✓ Copied".into(), FontId::proportional(12.0), Color32::WHITE.gamma_multiply(alpha));
+    let g = ui.painter().layout_no_wrap(format!("{} Copied", crate::platform::icon::CHECK), FontId::proportional(12.0), Color32::WHITE.gamma_multiply(alpha));
     let size = g.size() + vec2(16.0, 6.0);
     // Just above and right of the anchor, kept inside the pane; below it when there is no room above.
     let anchor = c.pos.or(sel_end).unwrap_or(pos2(rect.right(), rect.top()));

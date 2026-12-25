@@ -3,7 +3,7 @@
 //! The daemon creates a per-run directory (under the scuttle home) containing:
 //!   settings.json  – hooks (passed to `claude --settings`), each forwards its payload to `scut hook`
 //!   prompt.md      – appended system prompt telling Claude how it can use the terminal
-//!   init.ps1       – defines a `claude` function in our PowerShell panes that adds the flags above
+//!   init.*         – start-up files of the shells in our panes: a `claude` function that adds the flags above
 //!   events/<pane>.jsonl, ctl.jsonl – written by `scut`; the window tails them (and replays events on attach)
 
 use std::collections::HashMap;
@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use crate::platform::{exe_name, shell};
 
 pub struct Integration {
     pub dir: PathBuf,
@@ -60,9 +62,17 @@ How to work well here:
 - Keep the chat output concise; the overview already shows what each agent is doing.
 "#;
 
+fn prompt() -> String {
+    // On Linux there is a `less`, but Claude's tools can't drive it either.
+    if cfg!(windows) { PROMPT.into() } else { PROMPT.replace(" (there is none on Windows)", "") }
+}
+
 /// Hooks file passed to `claude --settings`: every event is forwarded to `scut hook`.
 fn settings_json(ct: &Path) -> String {
-    let hook_cmd = format!("\"{}\" hook", ct.to_string_lossy().replace('\\', "/"));
+    let hook_cmd = format!("\"{}\" hook", {
+        let p = ct.to_string_lossy();
+        if cfg!(windows) { p.replace('\\', "/") } else { p.into_owned() }
+    });
     let mut hooks = serde_json::Map::new();
     for ev in HOOK_EVENTS {
         hooks.insert(
@@ -71,41 +81,6 @@ fn settings_json(ct: &Path) -> String {
         );
     }
     serde_json::to_string_pretty(&serde_json::json!({ "hooks": hooks })).unwrap()
-}
-
-/// Dot-sourced by every shell pane. Its first line puts `bin_dir` (scut.exe) on PATH; `bin_dir_from_init` reads it back.
-fn init_script(dir: &Path, bin_dir: &Path) -> String {
-    format!(
-        r#"$env:PATH = '{ct_dir};' + $env:PATH
-function claude {{
-  $real = (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-  if (-not $real) {{ Write-Error 'claude executable not found on PATH'; return }}
-  $subs = 'accept-program','agents','attach','auth','auto-mode','doctor','gateway','import','install','logs','mcp','plugin','plugins','purge','respawn','rm','setup-token','stop','kill','ultrareview','update','upgrade'
-  if ($args.Count -gt 0 -and $subs -contains $args[0]) {{ & $real @args; return }}
-  & $real --settings '{settings}' --append-system-prompt-file '{prompt}' @args
-}}
-# Report the working directory at every prompt, so the overview can show the git tree of wherever you are.
-if (-not $global:__ct_prompt) {{
-  $global:__ct_prompt = $function:prompt
-  function global:prompt {{
-    try {{ if ((Get-Location).Provider.Name -eq 'FileSystem') {{ [IO.File]::WriteAllText('{cwd}\' + $env:SCUTTLE_PANE + '.txt', (Get-Location).ProviderPath) }} }} catch {{}}
-    if ($global:__ct_prompt) {{ & $global:__ct_prompt }} else {{ 'PS ' + (Get-Location) + '> ' }}
-  }}
-}}
-"#,
-        ct_dir = bin_dir.to_string_lossy(),
-        settings = dir.join("settings.json").display(),
-        prompt = dir.join("prompt.md").display(),
-        cwd = dir.join("cwd").display(),
-    )
-}
-
-/// The daemon's bin dir as recorded in its init.ps1 (same format since v0.1.0, so this also works for daemons that
-/// predate this code and never told the window where they run from).
-fn bin_dir_from_init(script: &str) -> Option<PathBuf> {
-    let rest = script.lines().next()?.strip_prefix("$env:PATH = '")?;
-    let dir = &rest[..rest.find(";'")?];
-    (!dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
 /// Write `content` unless the file already holds exactly that; returns whether it wrote. Replaces via a temp file
@@ -171,12 +146,14 @@ fn own_dir() -> Option<PathBuf> {
 /// Bring a daemon's run dir and scut.exe up to this window's version. `src_dir` holds this window's own scut.exe.
 /// Returns false if scut.exe needs another try.
 fn refresh(dir: &Path, src_dir: Option<&Path>) -> bool {
-    let _ = write_if_changed(&dir.join("prompt.md"), PROMPT.as_bytes());
-    let Some(bin_dir) = fs::read_to_string(dir.join("init.ps1")).ok().as_deref().and_then(bin_dir_from_init) else { return true };
-    let ct = bin_dir.join("scut.exe");
+    let _ = write_if_changed(&dir.join("prompt.md"), prompt().as_bytes());
+    let Some(bin_dir) = shell::recorded_bin_dir(dir) else { return true };
+    let ct = bin_dir.join(exe_name("scut"));
     let _ = write_if_changed(&dir.join("settings.json"), settings_json(&ct).as_bytes());
-    let _ = write_if_changed(&dir.join("init.ps1"), init_script(dir, &bin_dir).as_bytes());
-    let Some(src) = src_dir.map(|d| d.join("scut.exe")).filter(|s| s.is_file()) else { return true };
+    for (path, text) in shell::init_files(dir, &bin_dir) {
+        let _ = write_if_changed(&path, text.as_bytes());
+    }
+    let Some(src) = src_dir.map(|d| d.join(exe_name("scut"))).filter(|s| s.is_file()) else { return true };
     // Dev runs start the daemon from the build dir itself; never copy a file onto itself.
     let same_path = matches!((fs::canonicalize(&src), fs::canonicalize(&ct)), (Ok(a), Ok(b)) if a == b);
     if same_path || !ct.is_file() {
@@ -204,11 +181,14 @@ impl Integration {
         let _ = fs::create_dir_all(dir.join("events"));
         let _ = fs::create_dir_all(dir.join("cwd"));
 
-        let ct = bin_dir.join("scut.exe");
+        let ct = bin_dir.join(exe_name("scut"));
         let ct_available = ct.is_file();
         let _ = fs::write(dir.join("settings.json"), settings_json(&ct));
-        let _ = fs::write(dir.join("prompt.md"), PROMPT);
-        let _ = fs::write(dir.join("init.ps1"), init_script(&dir, &bin_dir));
+        let _ = fs::write(dir.join("prompt.md"), prompt());
+        for (path, text) in shell::init_files(&dir, &bin_dir) {
+            let _ = path.parent().map(fs::create_dir_all);
+            let _ = fs::write(path, text);
+        }
 
         Self { dir, ct_available, offsets: HashMap::new(), owner: true, retry_at: None }
     }
@@ -244,10 +224,6 @@ impl Integration {
             ("SCUTTLE_PANE".into(), pane.to_string()),
             ("SCUTTLE_DIR".into(), self.dir.to_string_lossy().to_string()),
         ]
-    }
-
-    pub fn init_stmt(&self) -> String {
-        format!(". '{}'", self.dir.join("init.ps1").display())
     }
 
     fn read_new_lines(&mut self, path: &Path) -> Vec<String> {
@@ -334,15 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn bin_dir_round_trips_through_init_script() {
-        let bin = PathBuf::from(r"C:\Users\x\AppData\Local\scuttle\bin");
-        let script = init_script(Path::new(r"C:\run\42"), &bin);
-        assert_eq!(bin_dir_from_init(&script), Some(bin));
-        assert_eq!(bin_dir_from_init("Write-Host hi"), None);
-        assert_eq!(bin_dir_from_init(""), None);
-    }
-
-    #[test]
     fn refresh_updates_stale_daemon_files() {
         let d = tmp("refresh");
         let (run, bin, src) = (d.join("run"), d.join("bin"), d.join("src"));
@@ -350,27 +317,32 @@ mod tests {
             fs::create_dir_all(p).unwrap();
         }
         fs::write(run.join("prompt.md"), "old prompt").unwrap();
-        fs::write(run.join("init.ps1"), init_script(&run, &bin)).unwrap();
+        for (path, text) in shell::init_files(&run, &bin) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let (scut, scuttle) = (exe_name("scut"), exe_name("scuttle"));
         fs::write(run.join("settings.json"), "{}").unwrap();
-        fs::write(bin.join("scut.exe"), "old scut").unwrap();
-        fs::write(bin.join("scut.exe.old-0"), "left over").unwrap();
-        fs::write(bin.join("scuttle.exe"), "running daemon").unwrap();
-        fs::write(src.join("scut.exe"), "new scut").unwrap();
-        fs::write(src.join("scuttle.exe"), "new window").unwrap();
+        fs::write(bin.join(&scut), "old scut").unwrap();
+        fs::write(bin.join(format!("{scut}.old-0")), "left over").unwrap();
+        fs::write(bin.join(&scuttle), "running daemon").unwrap();
+        fs::write(src.join(&scut), "new scut").unwrap();
+        fs::write(src.join(&scuttle), "new window").unwrap();
 
         assert!(refresh(&run, Some(&src)));
-        assert_eq!(fs::read_to_string(run.join("prompt.md")).unwrap(), PROMPT);
+        assert_eq!(fs::read_to_string(run.join("prompt.md")).unwrap(), prompt());
         assert!(fs::read_to_string(run.join("prompt.md")).unwrap().contains("scut open"));
-        assert_eq!(fs::read_to_string(run.join("settings.json")).unwrap(), settings_json(&bin.join("scut.exe")));
-        assert_eq!(fs::read_to_string(bin.join("scut.exe")).unwrap(), "new scut");
-        assert_eq!(fs::read_to_string(bin.join("scuttle.exe")).unwrap(), "running daemon");
-        assert!(!bin.join("scut.exe.old-0").exists());
+        assert_eq!(fs::read_to_string(run.join("settings.json")).unwrap(), settings_json(&bin.join(&scut)));
+        assert_eq!(fs::read_to_string(bin.join(&scut)).unwrap(), "new scut");
+        assert_eq!(fs::read_to_string(bin.join(&scuttle)).unwrap(), "running daemon");
+        assert!(!bin.join(format!("{scut}.old-0")).exists());
         // Up to date: nothing to do, still fine.
         assert!(refresh(&run, Some(&src)));
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
+    #[cfg(windows)]
     fn update_file_moves_a_busy_target_aside() {
         let d = tmp("busy");
         let (src, dst) = (d.join("new.exe"), d.join("scut.exe"));

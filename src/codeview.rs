@@ -5,6 +5,7 @@
 //! tokenized and laid out, and their galleys are kept only while they stay on screen. The tokenizer knows comments,
 //! strings, numbers and keywords per language family; no grammar crates.
 
+use crate::platform::icon;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -705,7 +706,7 @@ impl Code {
             return;
         }
         if let Some(size) = self.truncated {
-            ui.label(RichText::new(format!("ⓘ Large file ({:.1} MB): showing the first {} MB.", size as f64 / 1048576.0, MAX_BYTES >> 20)).small().weak());
+            ui.label(RichText::new(format!("{} Large file ({:.1} MB): showing the first {} MB.", icon::INFO, size as f64 / 1048576.0, MAX_BYTES >> 20)).small().weak());
         }
         let edit_id = id.with("find");
         // Not while another text field (the notes, a tab name) has the keyboard.
@@ -815,7 +816,7 @@ impl Code {
             if ui.small_button("▼").on_hover_text("Next (Enter)").clicked() {
                 self.step(1);
             }
-            if ui.small_button("✕").on_hover_text("Close (Esc)").clicked() {
+            if ui.small_button(icon::CLOSE).on_hover_text("Close (Esc)").clicked() {
                 close = true;
             }
         });

@@ -18,6 +18,7 @@ mod layout;
 mod links;
 mod mascot;
 mod notes;
+mod platform;
 mod proto;
 mod snapshot;
 mod sidebar;
@@ -42,15 +43,17 @@ fn main() -> eframe::Result {
     }
     // Restarted by an update: let the previous window save and exit before we attach.
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
-        update::wait_for_pid(pid);
+        platform::wait_for_pid(pid);
     }
     if args.iter().any(|a| a == "--kill-daemon") {
         client::shutdown_daemon();
         return Ok(());
     }
+    let _ = proto::create_base_dir();
     // Test automation (SCUTTLE_DEV): never steal focus or appear on screen.
     let mut vp = egui::ViewportBuilder::default()
         .with_title("scuttle")
+        .with_app_id("scuttle") // Linux: ties the window to scuttle.desktop
         .with_icon(window_icon())
         .with_inner_size([1280.0, 800.0]);
     // Open as the last window closed: its size, and (not for test windows) its place and maximized state.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Scuttle
+Comment=Terminal for Claude Code
+Exec=scuttle
+Icon=scuttle
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;claude;
+StartupWMClass=scuttle

@@ -19,6 +19,8 @@ not ship them.
 | Ubuntu Light | Copyright 2011 Canonical Ltd. | Ubuntu Font Licence 1.0 |
 | Hack Regular | Copyright 2018 Source Foundry Authors; based on Bitstream Vera Sans Mono, Copyright (c) 2003 Bitstream, Inc. ("Bitstream" and "Vera" are reserved font names); DejaVu changes are in the public domain | MIT and Bitstream Vera License |
 | egui-icons (subset of emoji-icon-font) | Copyright (c) 2014 John Slegers | MIT |
+| emoji-icon-font (Linux only) | Copyright (c) 2014 John Slegers | MIT |
+| Noto Emoji Regular (Linux only) | Copyright 2013 Google Inc. | SIL Open Font License 1.1 |
 
 The license texts are in the `fonts/` directory of
 [epaint_default_fonts](https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts/fonts).
@@ -68,7 +70,10 @@ tracing-core, winreg, zmij
 Copyright (c) 1991-2024 Unicode, Inc.
 
 **(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0** (1): epaint_default_fonts (fonts above; the OFL-1.1 font,
-Noto Emoji, is not enabled and is not in the binary)
+Noto Emoji, is only in the Linux binary)
+
+**Linux only.** The Linux binary leaves out the Windows crates above and adds those that talk to X11 and Wayland. Its
+download carries the full list with licenses, `CRATES.txt`, written by `tools/linux/package.sh`.
 
 ## Toolchain runtime
 

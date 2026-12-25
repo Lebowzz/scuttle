@@ -100,7 +100,9 @@ pub struct ChatDoc {
 pub const DOCS_CAP: usize = 20;
 
 pub fn doc_key(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+    let p = path.to_string_lossy();
+    // Windows ignores case and takes either separator.
+    if cfg!(windows) { p.replace('/', "\\").to_lowercase() } else { p.into_owned() }
 }
 
 impl Session {

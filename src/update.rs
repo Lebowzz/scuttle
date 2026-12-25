@@ -19,10 +19,12 @@
 //! daemon protocol (`restart`) do sessions end: the layout is saved to disk and Claude chats are resumed
 //! with `claude --resume` in a fresh daemon.
 //!
+//! On Linux nothing is installed from here: the button opens the release's page, and `tools/linux/install.sh`
+//! (in the download) puts the new version in place. Everything about deciding what to offer is the same.
+//!
 //! Testing: a file `<state dir>/update-test` makes an update show as available. Its first line may name a
 //! local installer to use instead of downloading; a line `restart` forces the restart path.
 
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -30,11 +32,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::platform;
+
 const REPO: &str = "Lebowzz/scuttle";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Local checks (test marker, version already installed on disk) are a file read or two.
 const LOCAL_EVERY: Duration = Duration::from_secs(30);
-const NO_WINDOW: u32 = 0x0800_0000;
+/// The download a release must carry to be offered, along with its `.sha256`.
+const ASSET: &str = if cfg!(windows) { "Scuttle-Setup.exe" } else { "scuttle-linux-x86_64.tar.gz" };
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -44,6 +49,9 @@ pub enum Source {
     File(PathBuf),
     /// Already on disk (installed by another window or by hand): only the window needs to restart.
     Installed,
+    /// The page to download it from by hand.
+    #[cfg_attr(windows, allow(dead_code))]
+    Page(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,10 +164,9 @@ pub fn saved_workspace() -> PathBuf {
 }
 
 fn curl(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("curl.exe")
+    let out = platform::hide_console(&mut Command::new(platform::exe_name("curl")))
         .args(["-fsSL", "--max-time", "120", "-H", "User-Agent: scuttle-updater"])
         .args(args)
-        .creation_flags(NO_WINDOW)
         .output()
         .ok()?;
     out.status.success().then_some(out.stdout)
@@ -179,7 +186,7 @@ fn check_local() -> Option<Release> {
     if let Ok(t) = std::fs::read_to_string(test_marker()) {
         let first = t.lines().next().unwrap_or("").trim();
         let file = PathBuf::from(first);
-        let latest = format!("https://github.com/{REPO}/releases/latest/download/Scuttle-Setup.exe");
+        let latest = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
         let source = if !first.is_empty() && file.is_file() { Source::File(file) } else { Source::Url { checksum: format!("{latest}.sha256"), installer: latest } };
         return Some(Release { version: "test".into(), source, restart: t.lines().any(|l| l.trim() == "restart") });
     }
@@ -201,7 +208,11 @@ fn check_github() -> Option<Release> {
         return None;
     }
     let update = c.update_json.as_deref().and_then(|u| curl(&[u])).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    Some(Release { restart: needs_restart(update.as_ref(), &c.version), version: c.version, source: Source::Url { installer: c.installer, checksum: c.checksum } })
+    Some(Release { restart: needs_restart(update.as_ref(), &c.version), version: c.version, source: source(c.tag, c.installer, c.checksum) })
+}
+
+fn source(tag: String, installer: String, checksum: String) -> Source {
+    if cfg!(windows) { Source::Url { installer, checksum } } else { Source::Page(format!("https://github.com/{REPO}/releases/tag/{tag}")) }
 }
 
 /// A release from `releases/latest` worth offering, pending the master check.
@@ -233,7 +244,7 @@ fn candidate(latest: &Value, running: &str, installed: &str) -> Option<Candidate
     }
     let assets = latest["assets"].as_array()?;
     let asset = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name)).and_then(|a| a["browser_download_url"].as_str()).map(String::from);
-    Some(Candidate { tag: tag.into(), version: version.into(), installer: asset("Scuttle-Setup.exe")?, checksum: asset("Scuttle-Setup.exe.sha256")?, update_json: asset("update.json") })
+    Some(Candidate { tag: tag.into(), version: version.into(), installer: asset(ASSET)?, checksum: asset(&format!("{ASSET}.sha256"))?, update_json: asset("update.json") })
 }
 
 /// Compares master (base) with the release tag (head). Fully qualified refs, so a branch named like the tag
@@ -255,12 +266,14 @@ fn needs_restart(update: Option<&Value>, version: &str) -> bool {
     proto != Some(crate::proto::VERSION as u64)
 }
 
+#[cfg(windows)]
 /// The hash in a `sha256sum`-style file (`<64 hex>  Scuttle-Setup.exe`), lowercased.
 fn parse_checksum(text: &str) -> Option<String> {
     let h = text.split_whitespace().next()?;
     (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
 }
 
+#[cfg(windows)]
 /// SHA-256 as lowercase hex, by Windows' own CNG (no hashing crate).
 fn sha256_hex(data: &[u8]) -> Option<String> {
     #[link(name = "bcrypt")]
@@ -288,9 +301,18 @@ fn newer(a: &str, b: &str) -> bool {
     false
 }
 
+#[cfg(not(windows))]
+fn install(r: &Release) -> Result<(), String> {
+    match r.source {
+        Source::Installed => Ok(()),
+        _ => Err("updates are installed by hand on this system".into()),
+    }
+}
+
+#[cfg(windows)]
 fn install(r: &Release) -> Result<(), String> {
     let setup = match &r.source {
-        Source::Installed => return Ok(()),
+        Source::Installed | Source::Page(_) => return Ok(()),
         Source::File(p) => p.clone(),
         Source::Url { installer, checksum } => {
             let expected = curl(&[checksum]).and_then(|b| parse_checksum(&String::from_utf8_lossy(&b))).ok_or("could not get the installer's published SHA-256")?;
@@ -307,7 +329,7 @@ fn install(r: &Release) -> Result<(), String> {
             dst
         }
     };
-    let out = Command::new(&setup).args(["/S", "/update"]).creation_flags(NO_WINDOW).output().map_err(|e| format!("could not run the installer: {e}"))?;
+    let out = platform::hide_console(Command::new(&setup).args(["/S", "/update"])).output().map_err(|e| format!("could not run the installer: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -315,43 +337,26 @@ fn install(r: &Release) -> Result<(), String> {
     }
 }
 
-/// Where the installer puts scuttle.exe (the window restarts into this one).
+/// Where the installer puts scuttle (the window restarts into this one).
 pub fn installed_exe() -> Option<PathBuf> {
     let dir = match std::env::var_os("SCUTTLE_INSTALL_DIR") {
         Some(d) => PathBuf::from(d),
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("Scuttle"),
+        None if cfg!(windows) => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("Scuttle"),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".local/lib/scuttle"),
     };
-    Some(dir.join("scuttle.exe")).filter(|p| p.is_file())
+    Some(dir.join(platform::exe_name("scuttle"))).filter(|p| p.is_file())
 }
 
 /// Start the new window; it waits for this process to exit before attaching.
 pub fn relaunch() -> Result<(), String> {
-    let exe = installed_exe().or_else(|| std::env::current_exe().ok()).ok_or("no scuttle.exe to start")?;
-    Command::new(exe)
-        .args(["--after", &std::process::id().to_string()])
-        .current_dir(std::env::var_os("USERPROFILE").unwrap_or_else(|| ".".into()))
-        .creation_flags(0x0000_0008) // DETACHED_PROCESS
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// `--after <pid>`: wait (at most 15 s) for the previous window to finish saving and exit.
-pub fn wait_for_pid(pid: u32) {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn WaitForSingleObject(h: isize, ms: u32) -> u32;
-        fn CloseHandle(h: isize) -> i32;
-    }
-    // SAFETY: plain handle open / wait / close on a pid we were given.
-    unsafe {
-        let h = OpenProcess(0x0010_0000, 0, pid); // SYNCHRONIZE
-        if h != 0 {
-            WaitForSingleObject(h, 15_000);
-            CloseHandle(h);
-        }
-    }
+    let exe = installed_exe().or_else(|| std::env::current_exe().ok()).ok_or("no scuttle to start")?;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|| ".".into());
+    platform::spawn_detached(|| {
+        let mut c = Command::new(&exe);
+        c.args(["--after", &std::process::id().to_string()]).current_dir(&home);
+        c
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -363,7 +368,8 @@ mod tests {
 
     /// Shaped like the real `releases/latest` response for v0.3.2 (trimmed to the fields read).
     fn latest(tag: &str) -> Value {
-        let names = ["LICENSE", "Scuttle-Setup.exe", "Scuttle-Setup.exe.sha256", "THIRD-PARTY-NOTICES.md", "update.json"];
+        let sum = format!("{ASSET}.sha256");
+        let names = ["LICENSE", ASSET, &sum, "THIRD-PARTY-NOTICES.md", "update.json"];
         let assets: Vec<Value> = names.iter().map(|n| json!({"name": n, "browser_download_url": format!("{DL}/{tag}/{n}")})).collect();
         json!({"tag_name": tag, "draft": false, "prerelease": false, "target_commitish": "master", "assets": assets})
     }
@@ -393,8 +399,8 @@ mod tests {
         assert_eq!(c, Candidate {
             tag: "v0.4.0".into(),
             version: "0.4.0".into(),
-            installer: format!("{DL}/v0.4.0/Scuttle-Setup.exe"),
-            checksum: format!("{DL}/v0.4.0/Scuttle-Setup.exe.sha256"),
+            installer: format!("{DL}/v0.4.0/{ASSET}"),
+            checksum: format!("{DL}/v0.4.0/{ASSET}.sha256"),
             update_json: Some(format!("{DL}/v0.4.0/update.json")),
         });
         assert_eq!(compare_path(&c.tag), "compare/refs/heads/master...refs/tags/v0.4.0");
@@ -424,9 +430,9 @@ mod tests {
 
     #[test]
     fn release_needs_installer_and_checksum() {
-        for missing in ["Scuttle-Setup.exe", "Scuttle-Setup.exe.sha256"] {
+        for missing in [ASSET.to_string(), format!("{ASSET}.sha256")] {
             let mut r = latest("v0.4.0");
-            r["assets"].as_array_mut().unwrap().retain(|a| a["name"] != missing);
+            r["assets"].as_array_mut().unwrap().retain(|a| a["name"] != missing.as_str());
             assert_eq!(candidate(&r, "0.3.2", ""), None, "{missing}");
         }
         let mut r = latest("v0.4.0");
@@ -470,6 +476,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn checksum_file() {
         // The published Scuttle-Setup.exe.sha256 of v0.3.2.
         let h = "c0642d4da07c5d09e3a14b93321260cc907b6c77ceed5bbb6c9642abf2ac3f6e".to_string();
@@ -481,6 +488,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn sha256_matches_known_vectors() {
         assert_eq!(sha256_hex(b"").as_deref(), Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
         assert_eq!(sha256_hex(b"abc").as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));

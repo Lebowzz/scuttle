@@ -24,23 +24,11 @@ pub fn load() -> Geometry {
     };
     let pair = |k: &str| Some([v[k][0].as_f64()? as f32, v[k][1].as_f64()? as f32]);
     Geometry {
-        pos: pair("pos").filter(|p| on_screen(*p)),
+        pos: pair("pos").filter(|p| crate::platform::on_screen(*p)),
         size: pair("size").filter(|s| (300.0..20000.0).contains(&s[0]) && (200.0..20000.0).contains(&s[1])),
         maximized: v["maximized"].as_bool().unwrap_or(false),
         side: v["side"].as_f64().map(|w| w as f32).filter(|w| (100.0..10000.0).contains(w)),
     }
-}
-
-/// A saved corner on a monitor that is no longer there would open the window out of sight.
-pub(crate) fn on_screen(p: [f32; 2]) -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetSystemMetrics(index: i32) -> i32;
-    }
-    // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN: the box around all monitors.
-    // SAFETY: plain query, no pointers.
-    let [x, y, w, h] = [76, 77, 78, 79].map(|i| unsafe { GetSystemMetrics(i) } as f32);
-    w > 0.0 && p[0] >= x - 8.0 && p[1] >= y - 8.0 && p[0] < x + w - 100.0 && p[1] < y + h - 50.0
 }
 
 pub struct WinState {
@@ -67,9 +55,13 @@ impl WinState {
         g.maximized = maximized;
         if !maximized {
             // A maximized window keeps the size and place it goes back to.
-            if let (Some(o), Some(i)) = (outer, inner) {
+            // Wayland tells neither: only the size is known there, from what is drawn on.
+            let size = inner.map(|i| i.size()).unwrap_or_else(|| ctx.content_rect().size());
+            if let Some(o) = outer {
                 g.pos = Some([o.min.x.round(), o.min.y.round()]);
-                g.size = Some([i.width().round(), i.height().round()]);
+            }
+            if outer.is_some() == inner.is_some() {
+                g.size = Some([size.x.round(), size.y.round()]);
             }
         }
         if let Some(w) = side {
@@ -100,12 +92,13 @@ impl WinState {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::platform::on_screen;
 
     #[test]
     fn primary_monitor_corner_is_on_screen_and_far_away_is_not() {
         assert!(on_screen([100.0, 100.0]));
         assert!(!on_screen([-100000.0, 100.0]));
+        #[cfg(windows)] // elsewhere the window manager sees to it
         assert!(!on_screen([100.0, 100000.0]));
     }
 }

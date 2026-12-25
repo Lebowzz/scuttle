@@ -1,8 +1,8 @@
-//! The session daemon: owns every shell (ConPTY), one terminal emulator per pane, the Claude-integration
+//! The session daemon: owns every shell (ConPTY on Windows), one terminal emulator per pane, the Claude-integration
 //! directory, and the saved window layout. Windows attach and detach freely; the sessions keep running.
 //!
 //! Trust model: it listens on 127.0.0.1 only and every connection must present a 256-bit random token that is
-//! stored in `daemon.json` under the user's profile (`%LOCALAPPDATA%`). Anyone who can read that file already
+//! stored in `daemon.json` in the user's private state folder. Anyone who can read that file already
 //! has the user's privileges. Only one window is attached at a time; a new one replaces the old.
 
 use std::collections::HashMap;
@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::Processor;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, MasterPty, PtySize};
 use serde_json::{json, Value};
 
 use crate::integration::Integration;
+use crate::platform::{self, shell};
 use crate::proto;
 use crate::snapshot::snapshot;
 use crate::terminal::{new_term, Listener, PtyWriter, Size};
@@ -105,18 +106,6 @@ impl DPane {
     }
 }
 
-fn default_shell() -> (String, Vec<String>) {
-    let on_path = |exe: &str| {
-        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file())).unwrap_or(false)
-    };
-    for cand in ["pwsh.exe", "powershell.exe"] {
-        if on_path(cand) {
-            return (cand.to_string(), vec!["-NoLogo".into()]);
-        }
-    }
-    ("cmd.exe".into(), vec![])
-}
-
 fn spawn_pane(shared: &Arc<Shared>, conn: &Arc<Conn>, req: &Value) -> Result<(), String> {
     let cols = req["cols"].as_u64().unwrap_or(100).clamp(2, 1000) as usize;
     let rows = req["rows"].as_u64().unwrap_or(30).clamp(1, 1000) as usize;
@@ -127,24 +116,7 @@ fn spawn_pane(shared: &Arc<Shared>, conn: &Arc<Conn>, req: &Value) -> Result<(),
         .openpty(PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())?;
 
-    let (shell, mut args) = default_shell();
-    let script = if shared.integ.ct_available {
-        Some(match cmd_text {
-            Some(c) => format!("{}; {}", shared.integ.init_stmt(), c),
-            None => shared.integ.init_stmt(),
-        })
-    } else {
-        cmd_text.map(|c| c.to_string())
-    };
-    if shell != "cmd.exe" {
-        if let Some(script) = script {
-            args.push("-NoExit".into());
-            args.push("-Command".into());
-            args.push(script);
-        }
-    }
-    let mut cmd = CommandBuilder::new(&shell);
-    cmd.args(args);
+    let mut cmd = shell::command(shared.integ.ct_available.then_some(shared.integ.dir.as_path()), cmd_text);
     for (k, v) in shared.integ.env_for(id) {
         cmd.env(k, v);
     }
@@ -207,6 +179,7 @@ fn spawn_pane(shared: &Arc<Shared>, conn: &Arc<Conn>, req: &Value) -> Result<(),
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(400));
             if pane.core.lock().unwrap().exited {
+                let _ = pane.child.lock().unwrap().try_wait(); // Unix: collect its exit status
                 break;
             }
             let done = pane.child.lock().unwrap().try_wait().map(|s| s.is_some()).unwrap_or(false);
@@ -241,7 +214,11 @@ fn random_token() -> String {
 
 fn shutdown(shared: &Shared) -> ! {
     log("shutting down");
-    for p in shared.panes.lock().unwrap().values() {
+    let panes = shared.panes.lock().unwrap();
+    for p in panes.values() {
+        platform::hang_up(&**p.master.lock().unwrap());
+    }
+    for p in panes.values() {
         let _ = p.child.lock().unwrap().kill();
     }
     let _ = std::fs::remove_file(proto::daemon_json());
@@ -331,6 +308,7 @@ fn serve(shared: Arc<Shared>, stream: TcpStream) {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let pane = shared.panes.lock().unwrap().get(&v["pane"].as_u64().unwrap_or(0)).cloned();
                 if let Some(p) = pane {
+                    platform::hang_up(&**p.master.lock().unwrap());
                     let _ = p.child.lock().unwrap().kill();
                     // the watcher notices the exit and removes the pane
                 }
@@ -367,7 +345,7 @@ fn serve(shared: Arc<Shared>, stream: TcpStream) {
 
 /// Entry point for `scuttle --daemon [--dev]`.
 pub fn run(bin_dir: PathBuf) {
-    let _ = std::fs::create_dir_all(proto::base_dir());
+    let _ = proto::create_base_dir();
     std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {info}"))));
     log(&format!("starting from {}", bin_dir.display()));
     // Single instance.
@@ -376,7 +354,6 @@ pub fn run(bin_dir: PathBuf) {
     }) {
         return;
     }
-    let _ = std::fs::create_dir_all(proto::base_dir());
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) => return log(&format!("bind failed: {e}")),
@@ -397,7 +374,7 @@ pub fn run(bin_dir: PathBuf) {
 
     let info = json!({ "port": port, "token": token, "pid": std::process::id() });
     let tmp = proto::daemon_json().with_extension("tmp");
-    if std::fs::write(&tmp, info.to_string()).and_then(|_| std::fs::rename(&tmp, proto::daemon_json())).is_err() {
+    if platform::write_private(&tmp, info.to_string().as_bytes()).and_then(|_| std::fs::rename(&tmp, proto::daemon_json())).is_err() {
         shared.integ.cleanup();
         return;
     }

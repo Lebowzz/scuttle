@@ -16,6 +16,7 @@ use alacritty_terminal::term::Term;
 use alacritty_terminal::vte::ansi::Processor;
 use serde_json::{json, Value};
 
+use crate::platform::{self, exe_name};
 use crate::proto;
 use crate::terminal::{new_term, Listener};
 
@@ -74,13 +75,12 @@ fn copy_if_changed(src: &std::path::Path, dst: &std::path::Path) -> std::io::Res
     if same {
         return Ok(());
     }
-    std::fs::copy(src, dst).map(|_| ())
+    platform::copy_exe(src, dst)
 }
 
 /// Start the daemon from a private copy of our executables, so rebuilding or updating scuttle never fails
 /// because the (long-lived) daemon has the .exe locked.
 fn spawn_daemon() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let src_dir = exe.parent().ok_or("no exe dir")?.to_path_buf();
     let dev = std::env::var_os("SCUTTLE_DEV").is_some();
@@ -90,29 +90,25 @@ fn spawn_daemon() -> Result<(), String> {
         exe.clone()
     } else {
         let bin = proto::base_dir().join("bin");
-        std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        let dst = bin.join("scuttle.exe");
+        proto::create_base_dir().and_then(|_| std::fs::create_dir_all(&bin)).map_err(|e| e.to_string())?;
+        let dst = bin.join(exe_name("scuttle"));
         copy_if_changed(&exe, &dst).map_err(|e| format!("could not stage daemon binary: {e}"))?;
-        let ct = src_dir.join("scut.exe");
+        let ct = src_dir.join(exe_name("scut"));
         if ct.is_file() {
-            let _ = copy_if_changed(&ct, &bin.join("scut.exe"));
+            let _ = copy_if_changed(&ct, &bin.join(exe_name("scut")));
         }
         dst
     };
-    let build = |breakaway: bool| {
+    platform::spawn_detached(|| {
         let mut c = std::process::Command::new(&dst);
         c.arg("--daemon");
         if std::env::var_os("SCUTTLE_DEV").is_some() {
             c.arg("--dev");
         }
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (| CREATE_BREAKAWAY_FROM_JOB)
-        c.creation_flags(0x0000_0008 | 0x0000_0200 | if breakaway { 0x0100_0000 } else { 0 });
         c
-    };
-    // Prefer leaving any job object we are in (so the daemon outlives a terminal that kills its job on close);
-    // if the job forbids that, start it normally.
-    build(true).spawn().or_else(|_| build(false).spawn()).map(|_| ()).map_err(|e| format!("could not start daemon: {e}"))
+    })
+    .map_err(|e| format!("could not start daemon: {e}"))
 }
 
 fn live_daemon() -> Option<(u16, String)> {
@@ -164,7 +160,7 @@ impl Client {
         if ver != proto::VERSION {
             return Err(format!(
                 "A scuttle session daemon of a different version (v{ver}, this window is v{}) is running. \
-                 Quit it with `scuttle.exe --kill-daemon` (this closes its sessions) and start again.",
+                 Quit it with `scuttle --kill-daemon` (this closes its sessions) and start again.",
                 proto::VERSION
             ));
         }
